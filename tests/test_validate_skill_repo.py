@@ -436,6 +436,21 @@ class Isolation(Sandbox):
             resolved = validator.resolve_safe_executable("git", self.repo)
             self.assertTrue(os.path.samefile(resolved, GIT))
 
+    def test_windows_executable_directory_precedence(self):
+        first = self.base / "first"
+        second = self.base / "second"
+        command = write(first / "gh.cmd", "fake")
+        command.chmod(0o755)
+        write(second / "gh.exe", "fake").chmod(0o755)
+        search = os.pathsep.join([str(first), str(second)])
+        platform = SimpleNamespace(name="nt", environ={"PATH": search}, pathsep=os.pathsep,
+                                   access=os.access, X_OK=os.X_OK)
+        with mock.patch.object(validator, "os", platform):
+            self.assertEqual(validator.resolve_safe_executable("gh", self.repo), str(command))
+            executable = write(first / "gh.exe", "fake")
+            executable.chmod(0o755)
+            self.assertEqual(validator.resolve_safe_executable("gh", self.repo), str(executable))
+
     def test_executable_link_back_into_repository(self):
         name = "git.exe" if WINDOWS else "git"
         fake = self.put("bin/" + name, "fake")
@@ -602,6 +617,34 @@ class Configuration(Sandbox):
                 for flags in ([], ["--release"]):
                     self.error("PRIVATE_FILE", *flags)
                 path.unlink()
+
+    def test_large_ignored_extensionless_files(self):
+        self.config(ignorePaths=["build"])
+        self.put(".gitignore", "build/\n")
+        self.commit()
+        marker = '{"kind":"' + KIND + '"}'
+        duplicate = '{"kind":"' + KIND + '","kind":"other"}'
+        padded = " " * validator.CHUNK + duplicate
+        business = b'{"literals":[],"patterns":[]}'
+        for name, data, private in [
+            ("limit-plus-one", marker.encode().ljust(LARGE), True),
+            ("utf8-bom", padded.encode("utf-8-sig").ljust(LARGE), True),
+            ("utf16-le", codecs.BOM_UTF16_LE + (padded + " " * (LARGE // 2)).encode("utf-16-le"), True),
+            ("utf16-be", codecs.BOM_UTF16_BE + (padded + " " * (LARGE // 2)).encode("utf-16-be"), True),
+            ("binary", b"\0" * LARGE, False),
+            ("business", business.ljust(LARGE), False),
+        ]:
+            path = self.put("build/local", data)
+            if name == "binary":
+                with path.open("rb") as stream:
+                    self.assertFalse(validator.starts_json_object(stream))
+                    self.assertEqual(stream.tell(), validator.CHUNK)
+            for flags in ([], ["--release"]):
+                with self.subTest(name=name, flags=flags):
+                    if private:
+                        self.error("PRIVATE_FILE", *flags)
+                    else:
+                        self.invoke(0, *flags)
 
     def test_public_exceptions(self):
         path = self.put("example", EXAMPLE)

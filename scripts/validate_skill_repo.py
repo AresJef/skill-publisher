@@ -81,8 +81,8 @@ def resolve_safe_executable(name, repo_dir):
             folder = Path(item).resolve()
             if not inside(folder, repo_dir):
                 folders.append(folder)
-    for extension in extensions:
-        for folder in folders:
+    for folder in folders:
+        for extension in extensions:
             candidate = (folder / (name + extension)).resolve()
             if inside(candidate, repo_dir):
                 continue
@@ -101,14 +101,30 @@ def identity(info):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
 
 
-def read_disk(path, expected):
+def starts_json_object(stream):
+    decoder = None
+    while chunk := stream.read(CHUNK):
+        if decoder is None:
+            utf16 = chunk.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+            encoding = "utf-16" if utf16 else "utf-8-sig"
+            decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        prefix = decoder.decode(chunk).lstrip(" \t\r\n")
+        if prefix:
+            return prefix.startswith("{")
+    return False
+
+
+def read_disk(path, expected, *, json_only=False):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     flags |= getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
         if identity(os.fstat(stream.fileno())) != expected:
             raise OSError("File replaced")
-        while data := stream.read(CHUNK):
-            yield data
+        if not json_only or starts_json_object(stream):
+            if json_only:
+                stream.seek(0)
+            while data := stream.read(CHUNK):
+                yield data
         if identity(os.fstat(stream.fileno())) != expected or identity(path.lstat()) != expected:
             raise OSError("File changed")
 
@@ -423,8 +439,9 @@ class Audit:
             for record in (self.common / "worktrees").glob("*/gitdir"):
                 roots.add(Path(record.read_text(encoding="utf-8").rstrip("\n")).resolve().parent)
         absolute = path.expanduser().absolute()
-        if inside(absolute, self.root):
-            self.protected_paths.add(absolute.relative_to(self.root).as_posix())
+        for candidate in (absolute, absolute.resolve()):
+            if inside(candidate, self.root):
+                self.protected_paths.add(candidate.relative_to(self.root).as_posix())
         for part in [*reversed(absolute.parents), absolute]:
             if any(inside(part, root) or inside(part.resolve(), root) for root in roots):
                 self.stop("PRIVATE_TERMS_IN_REPO", "Private configuration is not isolated.", 2)
@@ -629,7 +646,7 @@ class Audit:
         if any(key == "kind" and value == KIND for key, value in pairs):
             self.issue("PRIVATE_FILE", "Private configuration found in repository.", path)
 
-    def consume(self, path, chunks, size, publish, tree=False):
+    def consume(self, path, chunks, size, publish, tree=False, *, inspect_json=False):
         digest = hashlib.sha256()
         # Verify CRLF byte for byte, including chunk boundaries and EOF.
         can_convert = tree and self.checkout is not None
@@ -642,7 +659,7 @@ class Audit:
         binary = False
         large = size > LIMIT
         attributes = tree and self.drivers and posixpath.basename(path) == ".gitattributes"
-        inspect_json = path.lower().endswith(".json")
+        inspect_json = inspect_json or path.lower().endswith(".json")
         for chunk in chunks:
             digest.update(chunk)
             if can_convert:
@@ -753,19 +770,20 @@ class Audit:
         self.checkout = None
         if path in self.files:
             meta = self.files[path]
-            if not skip or path.lower().endswith(".json") or meta[3] <= LIMIT:
-                chunks = read_disk(self.physical[path], meta)
-                eol = self.index[path][3] if path in self.index else []
-                if batch and eol[:2] == ["i/lf", "w/crlf"] and path in self.tree:
-                    if meta[3] <= LIMIT:
-                        data = b"".join(chunks)
-                        self.checkout = iter([data])
-                        chunks = iter([data])
-                    else:
-                        self.checkout = read_disk(self.physical[path], meta)
-                digest, _ = self.consume(path, chunks, meta[3], not self.release and not skip)
-                if valid and not skip:
-                    self.disk_hash[path] = digest
+            json_only = skip and meta[3] > LIMIT and not path.lower().endswith(".json")
+            chunks = read_disk(self.physical[path], meta, json_only=json_only)
+            eol = self.index[path][3] if path in self.index else []
+            if batch and eol[:2] == ["i/lf", "w/crlf"] and path in self.tree:
+                if meta[3] <= LIMIT:
+                    data = b"".join(chunks)
+                    self.checkout = iter([data])
+                    chunks = iter([data])
+                else:
+                    self.checkout = read_disk(self.physical[path], meta)
+            digest, _ = self.consume(path, chunks, meta[3], not self.release and not skip,
+                                     inspect_json=json_only)
+            if valid and not skip:
+                self.disk_hash[path] = digest
         if skip or not valid:
             return
         self.scan(path, path, filename=True)
