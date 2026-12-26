@@ -135,7 +135,7 @@ class Sandbox(unittest.TestCase):
 
     def symlink(self, link, target):
         try:
-            link.symlink_to(target)
+            link.symlink_to(target, target_is_directory=target.is_dir())
         except OSError as exc:
             if WINDOWS and exc.winerror == 1314:
                 self.skipTest("Creating symlinks requires Windows developer mode or privilege")
@@ -484,6 +484,47 @@ class Isolation(Sandbox):
                         self.assertIsNone(report["git"]["head_sha"])
                 source.unlink()
 
+    def test_default_global_attributes(self):
+        self.commit()
+        self.git("config", "diff.demo.textconv", "unavailable-command")
+        for folder in (self.base / "xdg", self.base / ".config"):
+            if folder.name == "xdg":
+                self.env["XDG_CONFIG_HOME"] = str(folder)
+            else:
+                del self.env["XDG_CONFIG_HOME"]
+            source = write(folder / "git/attributes", "*.md diff=demo\n")
+            for flags in ([], ["--release"]):
+                with self.subTest(folder=folder, flags=flags):
+                    self.error("EXTERNAL_DRIVER", *flags, expected=1)
+            source.unlink()
+
+    def test_attributes_missing_on_disk_still_in_index(self):
+        self.put("sub/guide.md", "guide")
+        for name in (".gitattributes", "sub/.gitattributes"):
+            path = self.put(name, "*.md filter=demo\n")
+            self.commit()
+            path.unlink()
+            self.git("config", "filter.demo.clean", "unavailable-command")
+            for flags in ([], ["--release"]):
+                with self.subTest(name=name, flags=flags):
+                    self.error("EXTERNAL_DRIVER", *flags, expected=1)
+            self.git("config", "--unset", "filter.demo.clean")
+
+    def test_unsupported_git_option(self):
+        if WINDOWS:
+            write(self.base / "git.cmd", "@echo off\r\necho unknown option private-detail 1>&2\r\n"
+                  "exit /b 129\r\n")
+        else:
+            write(self.base / "git", "#!/bin/sh\necho 'unknown option private-detail' >&2\n"
+                  "exit 129\n").chmod(0o755)
+        self.env["PATH"] = str(self.base)
+        for flags in ([], ["--release"]):
+            with self.subTest(flags=flags):
+                report = self.error("GIT_UNAVAILABLE", *flags, expected=1)
+                self.assertIn("Requires Git 2.18+", report["errors"][0]["message"])
+                self.assertNotIn(b"private-detail", self.output)
+                self.assertNotIn(b"unknown option", self.output)
+
     def test_committed_attributes_only(self):
         attributes = self.put(".gitattributes", "*.md filter=demo diff=demo\n")
         self.commit()
@@ -539,6 +580,68 @@ class Configuration(Sandbox):
         report = self.error("SENSITIVE_MATCH", "--release")
         self.assertIn("build/cache", report["packages"]["sample"]["file_hashes"])
 
+    def test_ignored_cache_entries(self):
+        self.config(ignorePaths=["cache", "build"])
+        self.put(".gitignore", ".venv/\nnode_modules/\ncache/\nbuild/\n")
+        self.commit()
+        if not WINDOWS:
+            self.put("cache/bad?name", "cache")
+        if hasattr(os, "mkfifo"):
+            (self.repo / "build").mkdir()
+            os.mkfifo(self.repo / "build/pipe")
+        for name in (".venv/bin/python", "node_modules/.bin/cli", "cache/link", "build/link"):
+            with self.subTest(link=name):
+                link = self.repo / name
+                link.parent.mkdir(parents=True, exist_ok=True)
+                self.symlink(link, self.entry)
+        for flags in ([], ["--release"]):
+            report = self.invoke(0, *flags)
+            self.assertEqual(set(report["packages"]["sample"]["file_hashes"]),
+                             {CONFIG, ".gitignore", "SKILL.md"})
+
+    def test_cache_tracking_and_dirty_tree(self):
+        self.commit()
+        self.put(".venv/cache", "cache")
+        self.assertIn("DIRTY_WORKING_TREE", codes(self.invoke(0), "warnings"))
+        self.error("DIRTY_WORKING_TREE", "--release")
+        self.put(".gitignore", ".venv/\n")
+        self.commit()
+        for flags in ([], ["--release"]):
+            self.error("IGNORED_FILE_TRACKED_IN_GIT", *flags)
+
+    def test_ignored_private_hardlink(self):
+        self.put(".gitignore", ".venv/\n")
+        self.commit()
+        source = self.terms()
+        (self.repo / ".venv").mkdir()
+        os.link(source, self.repo / ".venv/local")
+        for flags in ([], ["--release"]):
+            self.error("PRIVATE_TERMS_IN_REPO", *flags, "--private-terms", source)
+            self.error("PRIVATE_FILE", *flags)
+
+    def test_links_to_ignored_directories(self):
+        self.config(ignorePaths=["ignored"])
+        self.put(".gitignore", "__pycache__/\n.venv/\nignored/\n")
+        self.put("README.md", "[cache](__pycache__)\n[a](.venv)\n[b](ignored)\n")
+        self.commit()
+        for folder in ("__pycache__", ".venv", "ignored"):
+            self.put(folder + "/file", "cache")
+        report = self.error("BROKEN_LINK")
+        self.assertEqual([(r["code"], r["line"]) for r in report["errors"]],
+                         [("BROKEN_LINK", n) for n in (1, 2, 3)])
+
+    def test_tracked_child_keeps_ignored_parent_linkable(self):
+        self.config(ignorePaths=["build"])
+        self.put("build/keep.md", "guide")
+        self.put("README.md", "[dir](build)")
+        for pattern in ("build/\n", ""):
+            self.put(".gitignore", pattern)
+            self.commit()
+            for flags in ([], ["--release"]):
+                with self.subTest(pattern=pattern, flags=flags):
+                    report = self.invoke(0, *flags)
+                    self.assertIn("build/keep.md", report["packages"]["sample"]["file_hashes"])
+
     def test_private_sources(self):
         def source(expected, *args):
             config = self.invoke(0, *args, private=True)["config"]
@@ -579,6 +682,51 @@ class Configuration(Sandbox):
                 path = write(root / "local", self.terms().read_bytes())
                 self.error("PRIVATE_TERMS_IN_REPO", "--private-terms", path)
                 path.unlink()
+
+    def test_relative_private_terms_from_repository(self):
+        self.commit()
+        self.terms().rename(self.base / "private-terms.json")
+        relative = "../private-terms.json"
+        self.env[TERMS_ENV] = relative
+        for flags in ([], ["--release"]):
+            for source, args in (("cli", ["--private-terms", relative]), ("env", [])):
+                with self.subTest(flags=flags, source=source):
+                    config = self.invoke(0, *flags, *args, private=True)["config"]
+                    self.assertTrue(config["private_terms_loaded"])
+                    self.assertEqual(config["private_terms_source"], source)
+        (self.repo / "subdir").mkdir()
+        for path in (".", "subdir/../../private-terms.json"):
+            for flags in ([], ["--release"]):
+                self.error("PRIVATE_TERMS_IN_REPO", *flags, "--private-terms", path)
+
+    def test_relative_private_symlinks(self):
+        source = self.terms()
+        self.put("file.json", source.read_bytes())
+        self.commit()
+        self.symlink(self.repo / "symlink-out", source)
+        (self.base / "outside").mkdir()
+        self.symlink(self.base / "outside/link-into-repo", self.repo)
+        for path in ("./symlink-out", "../outside/link-into-repo/file.json"):
+            for flags in ([], ["--release"]):
+                self.error("PRIVATE_TERMS_IN_REPO", *flags, "--private-terms", path)
+
+    def test_private_terms_case_aliases(self):
+        alias = self.base / "SAMPLE"
+        if not alias.exists() or not alias.samefile(self.repo):
+            self.skipTest("Requires a case-insensitive volume")
+        self.commit()
+        extra = self.base / "extra"
+        self.git("worktree", "add", "-q", "--detach", extra)
+        data = self.terms().read_bytes()
+        write(self.repo / ".git/terms.json", data)
+        write(extra / "local.json", data)
+        for path in ("../SAMPLE/.git/terms.json", "../EXTRA/local.json"):
+            self.env[TERMS_ENV] = path
+            for flags in ([], ["--release"]):
+                for args in ([], ["--private-terms", path]):
+                    with self.subTest(path=path, flags=flags, args=args):
+                        report = self.error("PRIVATE_TERMS_IN_REPO", *flags, *args, private=True)
+                        self.assertFalse(report["config"]["private_terms_loaded"])
 
     def test_private_symlink(self):
         target = self.put("inside", self.terms().read_bytes())
@@ -645,6 +793,45 @@ class Configuration(Sandbox):
                         self.error("PRIVATE_FILE", *flags)
                     else:
                         self.invoke(0, *flags)
+
+    def test_large_bom_private_files_on_disk_and_in_commit(self):
+        self.config(ignorePaths=["build"])
+        self.put(".gitignore", "build/\n")
+        padding = " \t" * validator.CHUNK
+        contents = padding + json.dumps({"kind": KIND, "data": "x" * LARGE})
+        files = {
+            "local": codecs.BOM_UTF8 + contents.encode(),
+            "little.bak": codecs.BOM_UTF16_LE + contents.encode("utf-16-le"),
+            "big": codecs.BOM_UTF16_BE + contents.encode("utf-16-be"),
+        }
+        for name, data in files.items():
+            self.put(name, data)
+        self.commit()
+
+        def check_private(names, *flags):
+            report = self.error("PRIVATE_FILE", *flags)
+            self.assertEqual({r["file"] for r in report["errors"] if r["code"] == "PRIVATE_FILE"},
+                             set(names))
+
+        for flags in ([], ["--release"]):
+            check_private(files, *flags)
+        for name in files:
+            (self.repo / name).unlink()
+        self.git("add", "-u")
+        # Only release reads the committed tree after the working copies disappear.
+        check_private(files, "--release")
+        self.commit()
+        for name, data in files.items():
+            self.put("build/" + name, data)
+        self.put("business", padding + json.dumps({"patterns": [], "data": "x" * LARGE}))
+        self.put("nested.bak", padding + json.dumps({"nested": {"kind": KIND}, "data": "x" * LARGE}))
+        self.git("add", "business", "nested.bak")
+        self.git("commit", "-qm", "business data")
+        for flags in ([], ["--release"]):
+            check_private(["build/" + name for name in files], *flags)
+        shutil.rmtree(self.repo / "build")
+        for flags in ([], ["--release"]):
+            self.invoke(0, *flags)
 
     def test_public_exceptions(self):
         path = self.put("example", EXAMPLE)
@@ -732,6 +919,13 @@ class PortablePaths(Sandbox):
         report = self.error("PATH_COLLISION")
         self.assertEqual(codes(report).count("PATH_COLLISION"), 2)
 
+    def test_tracked_cache_reported_once_across_index_and_tree(self):
+        self.put(".DS_Store", "cache")
+        self.commit()
+        report = self.error("IGNORED_FILE_TRACKED_IN_GIT", "--release")
+        self.assertEqual(codes(report), ["IGNORED_FILE_TRACKED_IN_GIT"])
+        self.assertEqual(report["errors"][0]["file"], ".DS_Store")
+
     def test_tracked_cache(self):
         self.put(".DS_Store", "cache")
         self.put("__pycache__/file.pyc", "cache")
@@ -800,6 +994,15 @@ class Yaml(Sandbox):
         self.put("agents/openai.yaml", "interface:\n" + "\n".join(fields))
         self.assertIn("PROMPT_SLUG", codes(self.invoke(0), "warnings"))
 
+    def test_all_package_versions_blank(self):
+        self.entry.unlink()
+        for name in ("a", "b"):
+            self.put("skills/" + name + "/SKILL.md", skill(name, '" "'))
+        self.commit()
+        for flags in ([], ["--release"]):
+            report = self.error("MISSING_VERSION", *flags)
+            self.assertEqual(codes(report), ["MISSING_VERSION"] * 2)
+
     def test_multi_versions(self):
         self.entry.unlink()
         self.put("skills/a/SKILL.md", skill("a", "1.0"))
@@ -835,6 +1038,57 @@ class Markdown(Sandbox):
         self.put("README.md", "\n".join(lines))
         report = self.error("BROKEN_LINK")
         self.assertEqual([row["line"] for row in report["errors"]], expected)
+
+    def test_nested_and_continued_links(self):
+        link = "[Guide](missing.md)"
+        fence = chr(96) * 3
+        cases = [
+            ("1. Install\n    - " + link, 2),
+            ("Paragraph\n    " + link, 2),
+            (f"{fence}inline{fence} text\n{link}", 2),
+            (f"- Step\n\n  {fence}md\n  > quote\n  {fence}\n\n{link}", 7),
+            ("- Step\n\n  > Note\n\n    - " + link, 5),
+            (f"- > {fence}md\n  > [example](fake.md)\n  > {fence}\n\n{link}", 5),
+        ]
+        for content, line in cases:
+            with self.subTest(content=content):
+                self.put("README.md", content)
+                self.commit()
+                for flags in ([], ["--release"]):
+                    report = self.error("BROKEN_LINK", *flags)
+                    self.assertEqual([(r["code"], r["file"], r["line"]) for r in report["errors"]],
+                                     [("BROKEN_LINK", "README.md", line)])
+                target = self.put("missing.md", "guide")
+                self.commit()
+                for flags in ([], ["--release"]):
+                    self.invoke(0, *flags)
+                target.unlink()
+
+    def test_indented_code_after_breaks_and_inside_lists(self):
+        code = "[example](fake.md)"
+        tick = chr(96)
+        blocks = ["    " + code, "- Step\n\n      " + code, "~~~\n" + code + "\n~~~",
+                  tick + code + tick]
+        for rule in ("***", "- - -", "___", "---"):
+            for gap in ("\n", "\n\n"):
+                blocks.append(rule + gap + "    " + code)
+        self.put("README.md", "\n\n".join(blocks))
+        self.commit()
+        for flags in ([], ["--release"]):
+            self.invoke(0, *flags)
+
+    def test_percent_validation_only_in_local_path(self):
+        self.put("README.md", "[here](#100%-ready)\n[web](https://example.com/100%done)\n"
+                 "[query](SKILL.md?100%)")
+        self.commit()
+        for flags in ([], ["--release"]):
+            self.invoke(0, *flags)
+        self.put("README.md", "[encoded](C%3A/a.md)\n[drive](D:guide.md)\n[bad](bad%gg)")
+        self.commit()
+        for flags in ([], ["--release"]):
+            report = self.error("INVALID_LINK", *flags)
+            self.assertEqual([(r["code"], r["line"]) for r in report["errors"]],
+                             [("INVALID_LINK", n) for n in (1, 2, 3)])
 
     def test_encoded_hash_once_and_anchor(self):
         self.put("README.md", "[notes](%23notes.md)\n[here](#anchor)\n[remote](https://example.org)")
@@ -947,8 +1201,49 @@ class SensitiveData(Sandbox):
         report = self.error("SENSITIVE_MATCH")
         self.assertIn("NON_UTF8_TEXT", codes(report, "warnings"))
 
+    def test_team_email_and_package_name_are_not_credentials(self):
+        self.entry.unlink()
+        name = "task-automation-guidelines"
+        email = "helpdesk-customer-support-team@example.org"
+        self.put("skills/" + name + "/SKILL.md", skill(name, email) + name + "\n" + email)
+        self.commit()
+        for flags in ([], ["--release"]):
+            report = self.invoke(0, *flags)
+            self.assertEqual(report["packages"][name]["version"], email)
+            self.assertNotIn(b"<redacted", self.output)
+            human = self.invoke(0, *flags, human=True)
+            self.assertIn(name, human)
+            self.assertIn(email, human)
+            self.assertNotIn("<redacted", human)
+
+    def test_word_internal_tokens_across_stream_boundaries(self):
+        self.put("original", b"x" * (65536 - 8) + TOKEN.encode() + b"\n" + b"x" * LARGE)
+        # Long suffixes keep a match alive when the next chunk rescans the overlap.
+        data = bytearray()
+        for prefix in ("sk-", "ghp_", "AK" + "IA"):
+            for distance in (4096, 4097, 8):
+                start = ((len(data) // 65536) + 2) * 65536 - distance
+                data.extend(b"x" * (start - len(data)))
+                data.extend(prefix.encode() + b"A" * 4200 + b"\n")
+        self.put("overlap", data.ljust(LARGE, b"x"))
+        self.commit()
+        for flags in ([], ["--release"]):
+            self.invoke(0, *flags)
+
+    def test_token_delimiters_and_split_assignment(self):
+        token = "sk-" + "a" * 20
+        lines = [prefix + token for prefix in ("", " ", '"', ":", "=")]
+        self.put("ordinary", "\n".join(lines))
+        self.put("split", ("x" * (65536 - 3) + "=" + token + "\n").ljust(LARGE, "x"))
+        self.commit()
+        for flags in ([], ["--release"]):
+            report = self.error("SENSITIVE_MATCH", *flags)
+            expected = [("ordinary", line, "TOKEN_SK") for line in range(1, 6)]
+            expected.append(("split", 1, "TOKEN_SK"))
+            self.assertEqual([(r["file"], r["line"], r["rule"]) for r in report["errors"]], expected)
+
     def test_large_boundary_and_incomplete_custom_regex(self):
-        data = b"x" * (65536 - 8) + TOKEN.encode() + b"\n" + b"x" * LARGE
+        data = b"x" * (65536 - 9) + b" " + TOKEN.encode() + b"\n" + b"x" * LARGE
         self.put("large", data)
         self.commit()
         report = self.error("SENSITIVE_MATCH", "--release")
@@ -1026,6 +1321,83 @@ sys.exit(module.main(sys.argv[3:]))
         self.assertEqual(report["github"]["status"], "skipped")
         self.assertIn("GITHUB_SKIPPED", codes(report, "warnings"))
         self.assertFalse(self.log.exists())
+
+    def test_skip_github_uses_local_origin_for_private_allowlist(self):
+        self.put("note", "unpublished")
+        self.commit()
+        entry = dict(file="note", match="unpublished", repo="owner/sample")
+        terms = self.terms(literals=["unpublished"], allowedMatches=[entry])
+        for owner, expected in (("owner", 0), ("fork", 2)):
+            self.git("remote", "set-url", "origin", f"https://github.com/{owner}/sample.git")
+            for flags in ([], ["--release"]):
+                with self.subTest(owner=owner, flags=flags):
+                    report = self.invoke(expected, *flags, "--skip-github", "--private-terms",
+                                         terms, github=True)
+                    self.assertEqual(report["github"]["status"], "skipped")
+                    self.assertIsNone(report["github"]["repo"])
+                    self.assertFalse(self.log.exists())
+                    if expected:
+                        self.assertEqual(codes(report), ["SENSITIVE_MATCH"])
+                        self.assertEqual(report["errors"][0]["file"], "note")
+
+    def test_local_paths_in_metadata_and_diagnostics(self):
+        for root, prefix, suffix in [
+            ("Volumes", "DEST=", ""), ("srv", "build=", ""), ("mnt", "", ""),
+            ("root", "[", "]"), ("C:", "build=", ""), ("D:", "[", "]"),
+        ]:
+            separator = "\\" if root == "C:" else "/"
+            path = separator.join([root, "projects", "internal-guide"])
+            if not root.endswith(":"):
+                path = "/" + path
+            value = prefix + path + suffix
+            self.put("SKILL.md", skill(json.dumps(value), json.dumps(value)))
+            self.env["GH_RESULT"] = json.dumps({"description": "Install " + value,
+                                                "repositoryTopics": [{"name": "tools"}]})
+            self.commit()
+            for flags in ([], ["--release"]):
+                with self.subTest(value=value, flags=flags):
+                    report = self.error("NAME_MISMATCH", *flags, github=True)
+                    self.assertEqual(codes(report), ["NAME_MISMATCH"])
+                    self.assertEqual(report["github"]["status"], "checked")
+                    self.assertTrue(report["github"]["description"].startswith("<redacted#"))
+                    self.assertTrue(report["packages"]["sample"]["version"].startswith("<redacted#"))
+                    self.assertIn("<redacted#", report["errors"][0]["message"])
+                    for text in json_strings(report):
+                        self.assertNotIn(path, text)
+                        self.assertNotIn("internal-guide", text)
+                    human = self.invoke(2, *flags, github=True, human=True)
+                    self.assertNotIn("internal-guide", human)
+                    self.assertIn("<redacted#", human)
+
+    def test_public_urls_and_relative_paths_remain_visible(self):
+        for value in ("https://host/" + "srv/projects", "docs/" + "srv/projects"):
+            self.put("SKILL.md", skill(version=value))
+            self.env["GH_RESULT"] = json.dumps({"description": value, "repositoryTopics": []})
+            self.commit()
+            for flags in ([], ["--release"]):
+                report = self.invoke(0, *flags, github=True)
+                self.assertEqual(report["github"]["description"], value)
+                self.assertEqual(report["packages"]["sample"]["version"], value)
+                self.assertIn(value, self.invoke(0, *flags, github=True, human=True))
+
+    def test_anchored_private_pattern_reuses_alias_in_diagnostics(self):
+        terms = self.terms(patterns=["^unpublished$"])
+        self.put("SKILL.md", skill("unpublished", "unpublished"))
+        self.put("README.md", "[guide](unpublished)")
+        self.commit()
+        alias = "<redacted#1>"
+        for flags in ([], ["--release"]):
+            args = [*flags, "--private-terms", terms]
+            report = self.invoke(2, *args)
+            self.assertNotIn(b"unpublished", self.output)
+            self.assertEqual(report["packages"]["sample"]["version"], alias)
+            self.assertEqual(codes(report), ["BROKEN_LINK", "NAME_MISMATCH"])
+            human = self.invoke(2, *args, human=True)
+            self.assertNotIn("unpublished", human)
+            self.assertEqual(human.count(alias), 3)
+            for row in report["errors"]:
+                self.assertIn(alias, row["message"])
+                self.assertIn(row["message"], human)
 
     def test_failed_probe(self):
         self.env["STUB_EXIT"] = "1"
