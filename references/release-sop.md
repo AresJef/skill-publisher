@@ -1,6 +1,6 @@
 # 发布与读回规程
 
-从主干、功能分支或任意工作树开发均可。先将改动合入目标默认分支，再从该分支的洁净工作树执行[入口严检、走读与审批](../SKILL.md)。下文以 `origin`、`main`、`OWNER/REPO`、`vX.Y.Z` 为例。审批前填入发行提交 `R`、文案、主题及发布说明。读回时用实际返回的对象号替换查询占位符。按阶段逐条核对，禁止整段批量执行。
+从主干、功能分支或任意工作树开发均可。先将改动合入目标默认分支，再从该分支的洁净工作树执行[入口严检、走读与审批](../SKILL.md)。下文以 `origin`、`main`、`github.com/OWNER/REPO`、`vX.Y.Z` 为例。审批前填入发行提交 `R`、文案、主题及发布说明。读回时用实际返回的对象号替换查询占位符。按阶段逐条核对，禁止整段批量执行。
 
 ## 写前只读核对（两种 Shell 通用）
 
@@ -14,10 +14,11 @@ git rev-parse HEAD refs/heads/main
 git tag --list vX.Y.Z
 ```
 
-- 确认读写地址唯一且指向同一仓，展示时隐去凭证。GitHub 还须与 `OWNER/REPO` 一致。核对远端 HEAD 指向默认分支、本地当前分支为该分支、状态为空、两个本地提交号均为获批的完整 `R`。比较严检报告与审批指纹。
+- 确认读写地址唯一且指向同一仓，展示时隐去凭证。核对远端 HEAD 指向默认分支、本地当前分支为该分支、状态为空、两个本地提交号均为获批的完整 `R`。比较严检报告与审批指纹。
 - 已有远端分支时，用 `git merge-base --is-ancestor <远端分支提交> <R>` 确认可快进或已等于 `R`。本地缺对象、同名标签已存在、远端信息不全或任何意外变化均停步查明。续发见恢复表。
+- GitHub 写前用 `gh repo view github.com/OWNER/REPO --json url,nameWithOwner,description,repositoryTopics` 获取门面前值。逐项核实返回的主机、所有者与仓名均与 Git 读写远端及获批目标一致，无法确认即停写。若获批的是其他 GitHub 主机，所有 `gh` 命令统一替换为该主机，严检用 `--skip-github` 跳过固定指向 github.com 的探测。
 - **空远端首次建主干单独获批**。用 `git ls-remote origin` 确认成功且无引用，核实托管方预定默认分支。获批后执行 `git push --no-follow-tags origin refs/heads/main:refs/heads/main`，重读 HEAD 和分支，确认默认分支为 `main` 且指向 `R` 后才继续。无输出的网络故障不能当空仓。
-- GitHub 用 `gh repo view OWNER/REPO --json nameWithOwner,description,repositoryTopics` 获取前值。仅获批时执行 `gh repo edit OWNER/REPO --description '获批简介' --add-topic approved-topic`，再用同一查询核实结果。纯 Git 跳过门面和 Release。
+- 仅获批时执行 `gh repo edit github.com/OWNER/REPO --description '获批简介' --add-topic approved-topic`，再用上述门面查询核实结果。纯 Git 跳过门面和 Release。
 
 ## 附注标签与原子推送
 
@@ -30,7 +31,7 @@ git tag -a vX.Y.Z R -m 'vX.Y.Z'
 git cat-file -t refs/tags/vX.Y.Z
 git rev-parse refs/tags/vX.Y.Z
 git rev-parse 'refs/tags/vX.Y.Z^{commit}'
-git push --atomic --no-follow-tags origin main refs/tags/vX.Y.Z
+git push --atomic --no-follow-tags origin refs/heads/main:refs/heads/main refs/tags/vX.Y.Z:refs/tags/vX.Y.Z
 git ls-remote origin refs/heads/main refs/tags/vX.Y.Z 'refs/tags/vX.Y.Z^{}'
 ```
 
@@ -41,7 +42,7 @@ git tag -a vX.Y.Z R -m 'vX.Y.Z'
 git cat-file -t refs/tags/vX.Y.Z
 git rev-parse refs/tags/vX.Y.Z
 git rev-parse 'refs/tags/vX.Y.Z^{commit}'
-git push --atomic --no-follow-tags origin main refs/tags/vX.Y.Z
+git push --atomic --no-follow-tags origin refs/heads/main:refs/heads/main refs/tags/vX.Y.Z:refs/tags/vX.Y.Z
 git ls-remote origin refs/heads/main refs/tags/vX.Y.Z 'refs/tags/vX.Y.Z^{}'
 ```
 
@@ -76,10 +77,10 @@ git ls-remote origin refs/heads/main refs/tags/vX.Y.Z 'refs/tags/vX.Y.Z^{}'
 **GitHub 再验第三方。** 两方通过且确认 Release 尚不存在，才可按批准范围执行创建行。已有 Release 直接核验。下列命令适用于两种 Shell。
 
 ```sh
-gh release create vX.Y.Z --repo OWNER/REPO --verify-tag --title 'vX.Y.Z' --notes '获批发布说明'
-gh release view vX.Y.Z --repo OWNER/REPO --json tagName,isDraft,url
-gh api repos/OWNER/REPO/git/ref/tags/vX.Y.Z
-gh api 'repos/OWNER/REPO/git/tags/<tag_obj_sha>'
+gh release create vX.Y.Z --repo github.com/OWNER/REPO --verify-tag --title 'vX.Y.Z' --notes '获批发布说明'
+gh release view vX.Y.Z --repo github.com/OWNER/REPO --json tagName,isDraft,url
+gh api --hostname github.com repos/OWNER/REPO/git/ref/tags/vX.Y.Z
+gh api --hostname github.com 'repos/OWNER/REPO/git/tags/<tag_obj_sha>'
 ```
 
 核对 `tagName` 与目标标签完全一致、`isDraft` 为 `false`、URL 属于目标仓并记录。用返回的标签名查询 ref，必须为 `object.type=tag` 且 `object.sha=O`。将该 SHA 代入最后一行，若仍指向 `tag`，沿新的 `object.sha` 继续查询。只接受最终 `object.type=commit` 且 `object.sha=R`。**严禁采信 `target_commitish`。**
@@ -88,7 +89,7 @@ gh api 'repos/OWNER/REPO/git/tags/<tag_obj_sha>'
 
 ## 半途失败与恢复
 
-先重查远端引用及适用的门面、Release，再决定补步。仅补已获批且确认缺失的动作，完成后从头读回。禁止 `git push --force`、删除或改写已发布标签。
+先重查远端引用及适用的门面、Release，再决定补步。仅补已获批且确认缺失的动作，完成后从头读回。禁止强推、删除或改写已发布标签。
 
 | 实际状态 | 下一步 |
 | --- | --- |

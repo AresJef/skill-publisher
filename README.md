@@ -4,7 +4,7 @@
 
 ## 快速上手
 
-macOS、Linux、Windows 需要 Python 3.9+ 和 Git。脚本只用 Python 标准库，无需安装第三方包或 Ruby。把完整目录以 `skill-publisher` 放到宿主的 Skill 目录即可使用 [Skill 入口](SKILL.md)，也可以直接运行[脚本](scripts/validate_skill_repo.py)。
+macOS、Linux、Windows 需要 Python 3.9+ 和 Git 2.11+。脚本只用 Python 标准库，无需安装第三方包或 Ruby。把完整目录以 `skill-publisher` 放到宿主的 Skill 目录即可使用 [Skill 入口](SKILL.md)，也可以直接运行[脚本](scripts/validate_skill_repo.py)。
 
 在本工具根目录执行，示例目标为相邻仓库 `demo-skill`。第一行随时可跑，第二行在合入目标分支并提交后运行。无需初始化配置。
 
@@ -55,9 +55,10 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 | 字段 | 内容 |
 | --- | --- |
 | `config` | `repo_config_loaded`、`private_terms_source`、`private_terms_loaded`、`private_pattern_count` |
-| `git` | `branch`、`head_sha`、`dirty`、`dirty_files`、`diff_check`、`cached_check` |
+| `git` | `is_git_repo`、`branch`、`head_sha`、`dirty`、`dirty_files`、`diff_check`、`cached_check` |
 | `github` | `status`（`checked`、`skipped` 或 `unavailable`）、`repo`、`description`、`topics` |
 | `packages[包名]` | `subpath`、`version`、`file_hashes`、磁盘 `package_sha`、提交 `commit_tree_package_sha` 和 `commit_tree` 的 `status`、`counts` 及非空差异清单 |
+| `packages[包名].commit_tree.status` | `not_run` 预检未要求对账，`match` 一致，`mismatch` 有差异，`unknown` 严检无法确定结果 |
 | `errors`、`warnings` | 每项含 `code`、`scope`、`file`、`line`、`rule`、`message`，敏感内容会被遮蔽 |
 
 发版以 `commit_tree_package_sha` 的 64 位十六进制值为基准，预检或提交中缺包时该值为 `null`。经核实的 LF 到 CRLF 转换可能让两个指纹不同而 `commit_tree.status` 仍为 `match`。即使指纹相同也要检查执行位差异 `mode_changed`。
