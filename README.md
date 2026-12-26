@@ -9,7 +9,7 @@ macOS、Linux、Windows 需要 Python 3.9+ 和 Git 2.18+。脚本只用 Python �
 先按[环境验活与按需配置](references/env-and-config.md)核实 Python 3.9+ 的绝对路径，避免误用系统假桩。
 
 - macOS 未安装命令行工具（CLT）时，跳过 `/usr/bin/python3` 及其别名，避免弹出安装框。
-- Windows 排除 `*\WindowsApps\*` 空壳。若有可信的启动器，先用 `py -0p` 核对已装路径，别直接运行 `py -3`，以免触发自动安装。
+- Windows 首次检查和安装后复验时，所有解释器路径都要排除 `*\WindowsApps\*`、`*\PyManager\*` 和同目录有 `pymanager.exe` 的 `python.exe` / `python3.exe`。可信的 `py.exe` 只用 `-0p` 查已装路径。不要盲跑 `py -3` 或直接运行 PyManager 同名代理，未安装 Python 时可能未经批准就触发自动安装。来源不明的转发器或管理器入口不试跑。
 - Linux 多版本并存时，若 `python3` 版本过低，继续检查 `python3.12` 等版本化命令。
 
 把下方 `<python-exe>` 换成已核实的绝对路径，在本工具根目录检查相邻仓库 `demo-skill`。第一行随时可预检，第二行在合入目标分支并提交后运行。无需初始化配置。
@@ -71,7 +71,7 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 
 ## 按需配置
 
-两份配置都用 UTF-8 JSON，拒绝重复键和未知键，`schemaVersion` 必须为整数 `1`。助手代写 `private-terms.json` 或 `.skill-publisher.json` 前，须展示绝对路径和合并原字段后的完整 JSON，获明确批准后才写。仓内配置须在 `--release` 前提交。
+两份配置都用 UTF-8 JSON，拒绝重复键和未知键，`schemaVersion` 必须为整数 `1`。仓内配置或待合并原字段命中敏感规则或私词时，先暂停预览，由用户在本地脱敏并重检确认命中消除后再合并。助手代写 `private-terms.json` 或 `.skill-publisher.json` 前，须展示绝对路径和合并原字段后的完整 JSON，获明确批准后才写。仓内配置须在 `--release` 前提交。
 
 ### 仓内只放公开设置
 
@@ -90,7 +90,7 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 
 - `packages` 须完整列出发现的包。单包路径为 `.`，多包路径为 `skills/<name>`，目录名与 `name` 一致。
 - `ignorePaths` 使用仓内 POSIX 相对路径，仅跳过未跟踪且已被 `.gitignore` 忽略的本地杂项。不能隐藏已跟踪文件、入口、仓根文档、配置或脏文件，也不能绕过私词表检查。
-- `allowedMatches` 每项需要精确相对路径 `file`、非空字面量 `match` 和非空理由 `reason`。仅用于公开的非凭证示例，禁用通配符和正则，不得指向配置自身。
+- `allowedMatches` 每项需要精确相对路径 `file`、非空字面量 `match` 和非空理由 `reason`。仅用于公开的非凭证用户目录路径示例，禁用通配符和正则，不得指向配置自身。
 
 ### 私词表只放仓外
 
@@ -143,13 +143,13 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 
 | 现象或诊断码 | 处理 |
 | --- | --- |
-| Python 3.9+ 缺失 / 三平台系统假桩 | macOS 无 CLT 时跳过 `/usr/bin/python3`。Windows 排除 `*\WindowsApps\*`，用可信启动器执行 `py -0p`。Linux 检查各个 `python3.X`。见[环境验活与按需配置](references/env-and-config.md)或[官网手动安装](https://www.python.org/downloads/)。助手不得未经批准安装，也不得跳过脚本用肉眼代检 |
+| Python 3.9+ 缺失 / 三平台系统假桩 | macOS 无 CLT 时跳过 `/usr/bin/python3`。Windows 首次与装后均从所有候选解释器路径中排除 `*\WindowsApps\*`、`*\PyManager\*` 及同目录有 `pymanager.exe` 的 `python.exe` / `python3.exe`。可信 `py.exe` 只用 `-0p` 查已装路径。禁止盲跑 `py -3` 或直接执行 PyManager 同名代理，以免在未安装 Python 时触发未经批准的自动安装。来源不明的转发器或管理器入口不试跑。Linux 检查各个 `python3.X`。见[环境验活与按需配置](references/env-and-config.md)或[官网手动安装](https://www.python.org/downloads/)。助手不得未经批准安装，也不得跳过脚本用肉眼代检 |
 | `NOT_REPO_ROOT` | 传入仓根 |
 | `GIT_UNAVAILABLE` | 确认仓外 PATH 可找到 Git 2.18+（`Requires Git 2.18+.`）。可从 [Git 官网](https://git-scm.com/downloads) 或用 Homebrew、winget、apt、dnf 手动安装。助手仅报错、给出指引后暂停，不提供一键补装 |
 | `EXTERNAL_DRIVER` | 检查 Git 属性引用的外部驱动，改用能隔离验证的环境 |
 | `INVALID_PRIVATE_TERMS` / `INVALID_REPO_CONFIG` | 分别检查仓外词表和仓内配置的键、类型与格式 |
 | `PRIVATE_TERMS_IN_REPO` / `PRIVATE_FILE` | 将私词表及其链接移出仓库和关联工作树 |
-| `SENSITIVE_MATCH` | 只报脱敏位置、行号和规则，不复述原文。优先移除泄露内容或改用安全占位符，文件名命中则改名。仓内 `.skill-publisher.json` 无法豁免凭证和私词。仅公开的非凭证路径或个人信息示例可考虑仓内 `allowedMatches`。公开示例误撞私词见上文仓外例外说明 |
+| `SENSITIVE_MATCH` | 只报脱敏位置、行号和规则，不复述原文。优先移除泄露内容或改用安全占位符，文件名命中则改名。仓内 `.skill-publisher.json` 无法豁免凭证和私词。仅公开的非凭证用户目录路径示例可考虑仓内 `allowedMatches`。公开示例误撞私词见上文仓外例外说明 |
 | `STALE_ALLOWED_MATCH` | 删除不再命中的仓内例外 |
 | `NAME_MISMATCH` / `VERSION_MISMATCH` | 核对安装名和多包版本 |
 | `BROKEN_LINK` | 核对路径大小写，严检时确认目标已提交 |
