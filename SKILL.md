@@ -1,26 +1,31 @@
 ---
 name: skill-publisher
-description: "用于公开 Skill Git 仓发布前确定性校验、打包指纹、脱敏检查、透明发版与三方读回。只读随时可跑，发版仅限人工点名，对外写入须先获明确人工批准。不用于 AI 指令文风或精简度审计、私有分发或业务代码发版。Check public Skill repos, hash packages, scan for leaks, release transparently and verify three ways. Not for prose audits, private rollout or app releases. Writes require human approval."
+description: "用于公开 Skill Git 仓发布前确定性校验、打包指纹、脱敏检查、透明发版与三方读回。只读随时可跑，发版仅限人工点名，安装、改配置及发布等写操作须先获明确人工批准。不用于 AI 指令文风或精简度审计、私有分发或业务代码发版。Check public Skill repos, hash packages, scan for leaks, release transparently and verify three ways. Not for prose audits, private rollout or app releases. Publishing and other writes require explicit human approval."
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # 公开 Skill 仓发布
 
 ## 只读校验
 
-首次直接预检，不启动配置向导。仅在需要屏蔽私词时引导创建仓外 `private-terms.json`（`kind` 为 `"skill-publisher-private-v1"`，严禁入仓）。仅需调整包名、路径或公开示例放行时，按[配置指南](README.md)使用仓根 `.skill-publisher.json`，只接受 `schemaVersion`、`packages`、`ignorePaths`、`allowedMatches`。
+首次直接只读预检，不弹配置向导。调用本 Skill 不授予写权限。安装、改配置及发布等写操作须先获当次目标与动作的明确人工批准，拒收“默认吧 / 随便 / 行 / 好”等模糊答复。
+
+**第 0 步**　先过滤假桩，再按候选绝对路径用 `-I -B -S -c 'import sys; print(sys.executable); print(sys.version_info[:2]); sys.exit(int(sys.version_info < (3, 9)))'` 验活 Python 3.9+。仅当退出 0 且版本达标，返回路径经过相同过滤并重验稳定后，绑定该绝对路径为 `<python-exe>`。
+- macOS 先查 `xcode-select -p`，无 CLT 跳过 `/usr/bin/python3` 及同一文件的别名。
+- Windows 排除 `*\WindowsApps\*`，启动器只用 `-0p` 查已装路径，禁盲跑 `py -3`。Linux 核实实际解释器版本。
+- 缺失、假桩或无法确认时转①。严禁未批安装或跳过 `validate_skill_repo.py` 由模型肉眼代检。
 
 从安装目录定位[校验脚本](scripts/validate_skill_repo.py)，将 `<repo>` 换成待检仓根。下列两组分别用于 macOS / Linux 和 Windows PowerShell，每组首行为预检，次行为严检。
 
 ```sh
-python3 -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>"
-python3 -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>" --release --json
+"<python-exe>" -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>"
+"<python-exe>" -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>" --release --json
 ```
 
 ```powershell
-py -3 -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>"
-py -3 -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>" --release --json
+& "<python-exe>" -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>"
+& "<python-exe>" -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>" --release --json
 ```
 
 - `repo_dir` 默认当前目录。预检列出脏文件后继续检查，退出 0 也不授权发布。`--release` 锁定洁净 `HEAD` 为发行提交 `R`，阻断脏树和提交树偏差。
@@ -36,12 +41,19 @@ py -3 -I -B "<skill-dir>/scripts/validate_skill_repo.py" "<repo>" --release --js
 2. 文档与脚本的相对路径能否从安装包实际到达？
 3. 独立安装后能否单用，有无未声明的宿主前提？
 
-仅在明确要求发布时读取[发布与读回规程](references/release-sop.md)。严检退出 0 且走读通过后，**列出计划并停步**。说明托管类型、Git 读写远端与 GitHub 仓名是否一致、目标分支、完整 40 位 `R`、版本、改动包及各自 64 位 SHA-256 提交指纹、Description 和 Topics 前后值、逐条展开的命令。不适用项标明原因。
+## 条件路由
 
-调用本 Skill 不授予写权限。修改门面、空远端首次建主干、打附注标签、推送、创建 GitHub Release 均须维护者明确批准当次目标与动作后才能逐条执行。
+仅命中时读取对应一份参考。发版前展示完整清单并停步等批。
+
+| 触发条件 | 仅读 |
+| --- | --- |
+| ① 缺 Python 3.9+、假桩、验活待核或 `GIT_UNAVAILABLE` | [环境](references/env-and-config.md) |
+| ② 屏蔽私词、`SENSITIVE_MATCH`、`NAME_MISMATCH`、`COMMIT_TREE_MISMATCH` 的 `extra` 或配置错 | [配置](references/env-and-config.md) |
+| ③ 明确要求发布且 `--release` 退出 0、三项走读全通过 | [发版确认](references/release-sop.md) |
+| ④ 远端不支持原子推送需转两步，或半途失败、漂移、冲突、状态未知 | [降级与恢复](references/release-sop.md) |
 
 ## 易错点
 
-- 脚本物理零写，严检不会修复或发布。写前重核洁净状态、提交、指纹和远端，漂移即停，重检并重新确认。
+- 脚本物理零写，仓内 `.skill-publisher.json` 无法豁免凭证与私词。发版写前重核洁净状态、提交、指纹和远端，漂移即停，重检并重新确认。
 - GitHub Release 的 `target_commitish` 不能证明发布提交。以默认分支、解引用标签、Release 关联标签的最终提交三者均等于 `R` 为准。
 - 中途失败先查远端，只补已批准且确认缺失的步骤，再完整读回。禁止强推或改动已发布标签。
