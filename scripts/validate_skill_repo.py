@@ -28,7 +28,7 @@ DIFFS = ("extra", "missing", "mismatched", "mode_changed", "unsupported", "eol_n
 GIT_FLAGS = ["--no-optional-locks", "--no-replace-objects", "--literal-pathspecs",
              "-c", "core.fsmonitor=false", "-c", "core.hooksPath=",
              "-c", "diff.external=", "-c", "core.quotepath=false"]
-CONFIG_KEYS = r"^(remote\.origin\.url|core\.filemode|(filter|diff)\..*\.(clean|smudge|process|command|textconv))$"
+CONFIG_KEYS = r"^(remote\.origin\.url|core\.filemode|core\.attributesfile|(filter|diff)\..*\.(clean|smudge|process|command|textconv))$"
 STATUS = ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all",
           "--no-renames", "--ignore-submodules=all"]
 RULES = {
@@ -74,16 +74,20 @@ def inside(path, root):
 
 
 def resolve_safe_executable(name, repo_dir):
-    filename = name + (".exe" if os.name == "nt" else "")
+    extensions = (".exe", ".cmd", ".bat") if os.name == "nt" else ("",)
+    folders = []
     for item in os.environ.get("PATH", "").split(os.pathsep):
-        if not item or item == ".":
-            continue
-        folder = Path(item).resolve()
-        candidate = (folder / filename).resolve()
-        if inside(folder, repo_dir) or inside(candidate, repo_dir):
-            continue
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+        if Path(item).is_absolute():
+            folder = Path(item).resolve()
+            if not inside(folder, repo_dir):
+                folders.append(folder)
+    for extension in extensions:
+        for folder in folders:
+            candidate = (folder / (name + extension)).resolve()
+            if inside(candidate, repo_dir):
+                continue
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     return None
 
 
@@ -292,12 +296,15 @@ class Audit:
         if (self.root / gitdir).resolve() != self.common:
             self.name = self.common.parent.name
         raw = self.command("config", "--null", "--get-regexp", CONFIG_KEYS, accept=(0, 1))
+        attributes_file = None
         for entry in raw.stdout.split(b"\0"):
             if not entry:
                 continue
             key, _, value = entry.decode(errors="replace").partition("\n")
             if key == "remote.origin.url":
                 self.origins.append(value)
+            elif key == "core.attributesfile":
+                attributes_file = value
             elif key == "core.filemode":
                 self.filemode = value.lower() not in {"false", "off", "no", "0"}
             elif value:
@@ -307,6 +314,10 @@ class Audit:
                 # Disable conversions even when attributes are only present in the index.
                 if driver == "filter":
                     self.git_cmd.extend(["-c", key + "=", "-c", "filter." + name + ".required=false"])
+        if attributes_file and self.drivers:
+            attrs = self.root / Path(attributes_file).expanduser()
+            if attrs.is_file():
+                self.check_attributes(attrs.read_bytes())
         if not args.skip_github:
             self.github["repo"] = args.github_repo or self.origin_repo()
 
@@ -368,6 +379,12 @@ class Audit:
                 self.check_attributes(attrs.read_bytes())
 
     def private_terms(self, args):
+        try:
+            self.load_private_terms(args)
+        except (OSError, RuntimeError):
+            self.stop("INVALID_PRIVATE_TERMS", "Cannot read private configuration.", level=1)
+
+    def load_private_terms(self, args):
         if args.no_private_terms:
             self.config["private_terms_source"] = "disabled"
             return
@@ -441,8 +458,10 @@ class Audit:
                     # General Python regexes can span an unbounded number of chunks.
                     if len(value) > 4096 or re.search(r"[+*{}()^$\\]", value):
                         self.complete_private_scan = False
+            repo_slug = args.github_repo or self.origin_repo()
             for entry in obj.get("allowedMatches", []):
-                if entry["repo"] == (self.github["repo"] or self.name):
+                expected = repo_slug if "/" in entry["repo"] else self.name
+                if entry["repo"] == expected:
                     self.private_allow.add((entry["file"], entry["match"]))
         except (ValueError, re.error, OverflowError, RecursionError):
             self.stop("INVALID_PRIVATE_TERMS", "Cannot validate private configuration.")
@@ -622,6 +641,7 @@ class Audit:
         invalid = False
         binary = False
         large = size > LIMIT
+        attributes = tree and self.drivers and posixpath.basename(path) == ".gitattributes"
         inspect_json = path.lower().endswith(".json")
         for chunk in chunks:
             digest.update(chunk)
@@ -638,7 +658,7 @@ class Audit:
             # retain only the rolling window, including potential extensionless JSON.
             if not buffered and not inspect_json and chunk.lstrip().startswith(b"{"):
                 inspect_json = True
-            if not large or inspect_json or (publish and path.lower().endswith((".md", "/openai.yaml"))):
+            if not large or attributes or inspect_json or (publish and path.lower().endswith((".md", "/openai.yaml"))):
                 buffered.extend(chunk)
             if not publish or not large:
                 continue
@@ -648,23 +668,39 @@ class Audit:
                 encoding = "utf-16" if utf16 else "utf-8-sig"
                 decoder = codecs.getincrementaldecoder(encoding)(errors="surrogateescape" if not utf16 else "strict")
             if not binary:
-                text = decoder.decode(chunk)
+                state = decoder.getstate()
+                try:
+                    text = decoder.decode(chunk)
+                except UnicodeError:
+                    decoder.setstate(state)
+                    decoder.errors = "replace"
+                    text = decoder.decode(chunk)
+                    invalid = True
                 invalid |= bool(re.search(r"[\udc80-\udcff]", text))
                 window = tail + text
                 self.scan(path, window, line, len(tail))
                 tail = window[-4096:]
                 line += window[:len(window) - len(tail)].count("\n")
         if large and publish and not binary:
-            final = decoder.decode(b"", final=True)
+            try:
+                final = decoder.decode(b"", final=True)
+            except UnicodeError:
+                final = "\ufffd"
             if final:
                 invalid = True
                 self.scan(path, tail + final, line, len(tail))
             if not self.complete_private_scan or any(len(t) > 4096 for t in self.literals):
                 self.issue("INCOMPLETE_SCAN", "Cannot guarantee streaming coverage for custom patterns.", path, level=1)
         data = bytes(buffered)
+        if attributes:
+            self.check_attributes(data)
         if data or not size:
             if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-                text = data.decode("utf-16")
+                try:
+                    text = data.decode("utf-16")
+                except UnicodeError:
+                    text = data.decode("utf-16", errors="replace")
+                    invalid = True
             elif b"\0" in data and not inspect_json:
                 text = None
             else:
@@ -886,15 +922,18 @@ class Audit:
             raw = re.sub(r"\\([() ])", r"\1", raw)
             try:
                 require(not re.search(r"%(?![0-9a-fA-F]{2})", raw))
-                target = unquote(raw, errors="strict")
-                require(not re.match(r"^[a-zA-Z]:|^[\\/]{2}", target))
-                if re.match(r"^[a-zA-Z][\w+.-]*:|^#", target):
+                # Only literal delimiters have URL syntax. Decode the path once.
+                local = re.split(r"[?#]", raw, maxsplit=1)[0]
+                require(not re.match(r"^[a-zA-Z]:|^[\\/]{2}", local))
+                require("\0" not in local and "\\" not in local)
+                if raw.startswith("#") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw):
                     continue
+                target = unquote(local, errors="strict")
+                require(not re.match(r"^[a-zA-Z]:|^[\\/]{2}", target))
                 require("\0" not in target and "\\" not in target)
             except ValueError:
                 self.issue("INVALID_LINK", "Malformed or platform-specific link.", path, number)
                 continue
-            target = unquote(re.split(r"[?#]", raw)[0], errors="strict")
             if not target:
                 continue
             dest = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
@@ -998,11 +1037,10 @@ def scalar(raw):
         value, end = json.JSONDecoder().raw_decode(raw)
         require(re.fullmatch(r"(?:\s+#.*)?", raw[end:]))
         return value
-    value = re.split(r"\s+#", raw, maxsplit=1)[0].rstrip()
-    require(not re.search(r":(?:\s|$)", value))
-    require(not re.match(r"[-?:](?:\s|$)|[!&*%@{}\[\],>|]", value))
-    require(value.lower() not in {"null", "~", "true", "false"})
-    return value
+    require(not re.search(r":(?:\s|$)", raw))
+    require(not re.match(r"[-?:](?:\s|$)|[!&*%@{}\[\],>|]", raw))
+    require(raw.lower() not in {"null", "~", "true", "false"})
+    return raw
 
 
 def parse_yaml(lines, front):
@@ -1045,6 +1083,8 @@ def parse_yaml(lines, front):
         raw = (pair[2] or "").strip()
         if raw.startswith("#"):
             raw = ""
+        elif not raw.startswith(("'", '"')):
+            raw = re.split(r"\s+#", raw, maxsplit=1)[0].rstrip()
         if not raw:
             require(full not in critical)
             if not indent:
@@ -1088,14 +1128,22 @@ def parse_yaml(lines, front):
 def markdown_links(text):
     fence = None
     masked = []
+    containers = []
     for line in text.splitlines():
+        prefix = re.match(r"(?: {0,3}>[ \t]?)*", line)[0]
+        level = prefix.count(">")
+        containers.append(level)
+        line = line[len(prefix):]
+        if fence and level < fence_level:
+            fence = None
         if fence:
-            if fence.fullmatch(line):
+            if level == fence_level and fence.fullmatch(line):
                 fence = None
             masked.append("")
             continue
         opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
         if opening:
+            fence_level = level
             marker = opening[1]
             fence = re.compile(r" {0,3}" + marker[0] + "{" + str(len(marker)) + r",}\s*")
             masked.append("")
@@ -1106,9 +1154,26 @@ def markdown_links(text):
     text = "\n".join(masked)
     text = re.sub(r"<!--.*?(?:-->|\Z)|(?<!\x60)(\x60+)(?!\x60).*?(?<!\x60)\1(?!\x60)",
                   lambda m: "\n" * m[0].count("\n") + " ", text, flags=re.S)
-    for number, line in enumerate(text.split("\n"), 1):
-        for start in re.finditer(r"(?<!\\)\]\(\s*|^ {0,3}\[[^\]]+\]:\s*", line):
-            rest = line[start.end():]
+    lines = text.split("\n")
+    brackets = 0
+    for index, line in enumerate(lines):
+        if not line.strip() or (index and containers[index] != containers[index - 1]):
+            brackets = 0
+        definition = re.match(r"^ {0,3}\[[^\]]+\]:", line)
+        starts = [definition.end()] if definition else []
+        for token in re.finditer(r"\\.|[\[\]]", line):
+            if token[0] == "[":
+                brackets += 1
+            elif token[0] == "]" and brackets:
+                brackets -= 1
+                if line.startswith("(", token.end()):
+                    starts.append(token.end() + 1)
+        for start in starts:
+            number = index + 1
+            rest = line[start:].lstrip()
+            if not rest and number < len(lines) and containers[index] == containers[number]:
+                rest = lines[number].lstrip()
+                number += 1
             if rest.startswith("<") and ">" in rest:
                 yield number, rest[1:rest.index(">")]
                 continue
