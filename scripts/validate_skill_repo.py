@@ -480,13 +480,30 @@ class Audit:
         for part in parts:
             absolute /= part
             candidates.append(absolute)
-        for candidate in (absolute, absolute.resolve()):
-            if inside(candidate, self.root):
-                self.protected_paths.add(candidate.relative_to(self.root).as_posix())
+        # resolve() need not restore the spelling stored on a case-insensitive volume.
+        root_ids = set()
+        for root in roots:
+            if root.exists():
+                root_ids.add(identity(root.stat())[:2])
+        checked = set()
         for part in candidates or [absolute]:
-            resolved = part.resolve()
-            if any(inside(part, root) or inside(resolved, root) for root in roots):
-                self.stop("PRIVATE_TERMS_IN_REPO", "Private configuration is not isolated.", 2)
+            for candidate in (part, part.resolve()):
+                protected = any(inside(candidate, root) for root in roots)
+                for ancestor in (candidate, *candidate.parents):
+                    if protected or ancestor in checked:
+                        break
+                    checked.add(ancestor)
+                    if ancestor.exists() and identity(ancestor.stat())[:2] in root_ids:
+                        protected = True
+                if protected:
+                    for target in (absolute, absolute.resolve()):
+                        if inside(target, self.root):
+                            self.protected_paths.add(target.relative_to(self.root).as_posix())
+                        if target.exists():
+                            file_id = identity(target.stat())[:2]
+                            self.protected_paths.update(name for name, meta in self.files.items()
+                                                        if meta[:2] == file_id)
+                    self.stop("PRIVATE_TERMS_IN_REPO", "Private configuration is not isolated.", 2)
         path = absolute.resolve(strict=True)
         info = path.stat()
         if not stat.S_ISREG(info.st_mode):
@@ -809,7 +826,7 @@ class Audit:
         if category == "eol_normalized":
             self.issue("CHECKOUT_EOL_NORMALIZED", "Checkout uses verified CRLF conversion.", path, level=0)
         else:
-            self.issue("COMMIT_TREE_MISMATCH", "Snapshot difference: " + category, path)
+            self.issue("COMMIT_TREE_MISMATCH", ("Snapshot difference: {}", category), path)
 
     def compare(self, path, converted):
         mode, oid = self.tree[path]
@@ -952,7 +969,7 @@ class Audit:
             if entry in published:
                 values = self.yaml(entry, True)
                 if values.get("name") != name:
-                    self.issue("NAME_MISMATCH", "Expected " + name + ", got " + values.get("name", "(missing)"), entry)
+                    self.issue("NAME_MISMATCH", ("Expected {}, got {}", name, values.get("name", "(missing)")), entry)
                 version = values.get("metadata.version") or values.get("version")
                 if len(roots) > 1 and not (version or "").strip():
                     self.issue("MISSING_VERSION", "Multi-package skills require a version.", entry)
@@ -972,7 +989,7 @@ class Audit:
         if self.release:
             targets = paths_with_parents(published)
         else:
-            targets = {d for d in self.directories if not self.skip(d)} | disk.keys()
+            targets = {d for d in self.directories if not self.skip(d)} | paths_with_parents(disk)
         targets = {nfc(p) for p in targets}
         for path in sorted(markdown):
             self.markdown(path, targets)
@@ -992,7 +1009,7 @@ class Audit:
                 "interface.display_name", "interface.short_description", "interface.default_prompt")
             for key in required:
                 if not values.get(key, "").strip():
-                    self.issue("MISSING_YAML_KEY", "Missing required scalar " + key, path)
+                    self.issue("MISSING_YAML_KEY", ("Missing required scalar {}", key), path)
             for number in skipped:
                 self.issue("YAML_UNVERIFIED", "Skipped optional YAML extension.", path,
                            number + int(front), level=0)
@@ -1026,7 +1043,7 @@ class Audit:
             if dest == ".." or dest.startswith(("../", "/")):
                 self.issue("EXTERNAL_PATH", "Relative link leaves the repository.", path, number, level=0)
             elif nfc(dest) not in targets:
-                self.issue("BROKEN_LINK", "Missing target or incorrect case: " + target, path, number)
+                self.issue("BROKEN_LINK", ("Missing target or incorrect case: {}", target), path, number)
 
     def probe(self, args):
         if args.skip_github:
@@ -1086,7 +1103,8 @@ class Audit:
                 return value
             if (value in self.protected_paths or next(self.matches(value), None) or re.search(r"://[^/\s]*@|[\ud800-\udfff]", value)
                     or (hasattr(self, "root") and str(self.root) in value)
-                    or re.search(r"(?:^|[\s'\"(:])/(?:tmp|private|var|opt|etc|Volumes|mnt|srv|media|root)/|(?:^|\s)[A-Za-z]:[\\/]", value)):
+                    or re.search(r"(?<![\w./\\~%+-])(?:/(?:tmp|private|var|opt|etc|Volumes|mnt|srv|media|root)/"
+                                 r"|[A-Za-z]:[\\/])", value)):
                 if value not in aliases:
                     label = "redacted-path" if path else "redacted"
                     aliases[value] = "<" + label + "#" + str(len(aliases) + 1) + ">"
@@ -1098,7 +1116,16 @@ class Audit:
             rows.sort(key=lambda row: (row["file"] or "", row["line"] or 0, row["code"], row["rule"] or ""))
             for row in rows:
                 row["file"] = safe(row["file"], True)
-                row["message"] = safe(row["message"])
+                message = row["message"]
+                if isinstance(message, tuple):
+                    template, *values = message
+                    message = template.format(*(safe(value) for value in values))
+                    # Preserve whole-message redaction for patterns spanning the template.
+                    original = template.format(*values)
+                    redacted = safe(original)
+                    if redacted != original:
+                        message = redacted
+                row["message"] = safe(message)
         self.git["branch"] = safe(self.git["branch"])
         for row in self.git["dirty_files"]:
             row["path"] = safe(row["path"], True)
@@ -1220,41 +1247,57 @@ def markdown_links(text):
     fence = None
     masked = []
     containers = []
-    indents = [0]
+    container_id = 0
+    stack = []
     paragraph = False
+    quote = re.compile(r" {0,3}> ?")
+    item = re.compile(r" {0,3}(?:[-+*]|\d{1,9}[.)])(?: {1,4}(?! )| |$)")
+    thematic = re.compile(r" {0,3}([*_-])(?: *\1){2,} *")
     for line in text.splitlines():
-        prefix = re.match(r"(?: {0,3}>[ \t]?)*", line)[0]
-        level = prefix.count(">")
-        if containers and level != containers[-1]:
-            indents = [0]
-            paragraph = False
-        containers.append(level)
-        line = line[len(prefix):].expandtabs(4)
-        if fence and (level < fence_level or (line.strip() and not line.startswith(" " * fence_indent))):
+        line = line.expandtabs(4)
+        # Consume only previously opened containers, in their original order.
+        # A blank line may continue a list without its indentation.
+        for depth, (kind, width) in enumerate(stack):
+            if kind == "quote":
+                prefix = quote.match(line)
+                if prefix:
+                    line = line[prefix.end():]
+                    continue
+            elif not line.strip() or line.startswith(" " * width):
+                line = line[width:]
+                continue
+            del stack[depth:]
+            container_id += 1
             fence = None
+            paragraph = False
+            break
         if fence:
-            if level == fence_level and fence.fullmatch(line[fence_indent:]):
+            if fence.fullmatch(line):
                 fence = None
+            containers.append(container_id)
             masked.append("")
             continue
-        if not line.strip():
+        # A thematic break takes precedence over a sequence of list markers.
+        while not thematic.fullmatch(line):
+            prefix = quote.match(line)
+            if prefix:
+                stack.append(("quote", 0))
+            else:
+                prefix = item.match(line)
+                if not prefix:
+                    break
+                stack.append(("list", prefix.end()))
+            container_id += 1
+            line = line[prefix.end():]
+            paragraph = False
+        containers.append(container_id)
+        if not line.strip() or thematic.fullmatch(line):
             paragraph = False
             masked.append("")
             continue
-        indent = len(line) - len(line.lstrip(" "))
-        while indent < indents[-1]:
-            indents.pop()
-        line = line[indents[-1]:]
-        # Each marker establishes the content column for its continuation lines.
-        while marker := re.match(r" {0,3}(?:[-+*]|\d{1,9}[.)])(?: {1,4}(?! )| |$)", line):
-            indents.append(indents[-1] + marker.end())
-            line = line[marker.end():]
-            paragraph = False
         opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
         if opening and (opening[1][0] != "\x60" or "\x60" not in line[opening.end():]):
             paragraph = False
-            fence_indent = indents[-1]
-            fence_level = level
             marker = opening[1]
             fence = re.compile(r" {0,3}" + marker[0] + "{" + str(len(marker)) + r",}\s*")
             masked.append("")
