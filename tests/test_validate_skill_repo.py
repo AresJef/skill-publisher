@@ -52,6 +52,18 @@ def fingerprint(files):
     return hashlib.sha256(payload).hexdigest()
 
 
+def json_strings(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from json_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from json_strings(item)
+    elif isinstance(value, str):
+        yield value
+
+
 def codes(report, group="errors"):
     return [row["code"] for row in report[group]]
 
@@ -258,7 +270,7 @@ class LayoutAndCli(Sandbox):
 
 
 class Snapshot(Sandbox):
-    def counted(self, release, budget):
+    def counted(self, release):
         # Observe real process creation including cat-file, without shell wrappers
         # that could reinterpret Git's regex arguments on Windows.
         flags = ["--skip-github", "--no-private-terms", "--json", str(self.repo)]
@@ -270,27 +282,57 @@ class Snapshot(Sandbox):
                 mock.patch.object(audit, "load_repo_config", wraps=audit.load_repo_config) as load:
             audit.run(validator.arguments(flags))
         self.assertTrue(audit.report["ok"], audit.report)
-        self.assertGreater(launches.call_count, 0)
-        self.assertLessEqual(launches.call_count, budget)
+        expected = ["rev-parse", "config", "status", "ls-files"]
+        if release:
+            expected.extend(["ls-tree", "cat-file"])
+        expected.append("status")
+        self.assertEqual(launches.call_count, len(expected))
         commands = [call.args[0] for call in launches.call_args_list]
-        for command in commands:
+        for command, subcommand in zip(commands, expected):
+            # Git options precede the subcommand, including -c key=value pairs.
+            actual = next(arg for arg in command[1:] if not arg.startswith("-") and "=" not in arg)
+            self.assertEqual(actual, subcommand)
             self.assertTrue(os.path.samefile(command[0], GIT))
             self.assertIn("--no-optional-locks", command)
             self.assertNotIn("hash-object", command)
-        self.assertEqual(sum("cat-file" in command for command in commands), int(release))
-        if release:
+        if release and (self.repo / CONFIG).exists():
             load.assert_called_once_with(self.git("show", "HEAD:" + CONFIG) + b"\n")
         return audit.report
+
+    def check_drift(self, path, code):
+        self.commit()
+        audit = validator.Audit(True)
+        args = validator.arguments(["--release", "--skip-github", "--no-private-terms", str(self.repo)])
+
+        inspect_files = audit.inspect_files
+
+        def inspect_then_change():
+            inspect_files()
+            self.put(path, "changed after inventory")
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(audit, "inspect_files", inspect_then_change):
+            with self.assertRaises(validator.Stop):
+                audit.run(args)
+        self.assertEqual(audit.report["exit_code"], 1)
+        self.assertEqual(codes(audit.report), [code])
+
+    def test_git_drift(self):
+        self.check_drift("new-untracked", "GIT_DRIFT")
+
+    def test_file_drift(self):
+        self.check_drift("SKILL.md", "FILE_DRIFT")
 
     def test_clean_budget_and_fingerprints(self):
         files = {"SKILL.md": self.entry.read_bytes(), "子/文": b"data", "a": b"\0blob"}
         for name, data in files.items():
             self.put(name, data)
         self.commit()
-        precheck = self.counted(False, 5)["packages"]["sample"]
+        precheck = self.counted(False)["packages"]["sample"]
         self.assertEqual(precheck["commit_tree"]["status"], "not_run")
         self.assertIsNone(precheck["commit_tree_package_sha"])
         self.assertEqual(precheck["package_sha"], fingerprint(files))
+        self.counted(True)
         report = self.invoke(0, "--release")
         package = report["packages"]["sample"]
         self.assertEqual(package["commit_tree"]["status"], "match")
@@ -313,7 +355,7 @@ class Snapshot(Sandbox):
         self.git("checkout-index", "-a", "-f", "-u")
         for path in paths:
             self.assertEqual(path.read_bytes(), blobs[path.name].replace(b"\n", b"\r\n"))
-        self.counted(True, 8)
+        self.counted(True)
         report = self.invoke(0, "--release")
         self.assertTrue(report["config"]["repo_config_loaded"])
         self.assertFalse(report["git"]["dirty"])
@@ -967,6 +1009,9 @@ sys.exit(module.main(sys.argv[3:]))
             if human:
                 self.assertIn("<redacted", report)
                 continue
+            for text in json_strings(report):
+                self.assertNotIn(str(terms), text)
+                self.assertNotIn(str(self.repo), text)
             self.assertEqual(report["github"]["status"], "checked")
             for field in ("description", "repo"):
                 self.assertTrue(report["github"][field].startswith("<redacted"))
