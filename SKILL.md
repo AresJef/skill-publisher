@@ -11,10 +11,10 @@ metadata:
 
 首次直接只读预检，不弹配置向导。调用本 Skill 不授予写权限。安装、改配置及发布等写操作须先获当次目标与动作的明确人工批准，拒收“默认吧 / 随便 / 行 / 好”等模糊答复。
 
-**第 0 步**　先过滤假桩，再按候选绝对路径用 `-I -B -S -c 'import sys; print(sys.executable); print(sys.version_info[:2]); sys.exit(int(sys.version_info < (3, 9)))'` 验活 Python 3.9+。仅当退出 0 且版本达标，返回路径经过相同过滤并重验稳定后，绑定该绝对路径为 `<python-exe>`。
+**第 0 步**　先过滤假桩，仅对已辨明为独立运行时的绝对路径用 `-I -B -S -c 'import sys; print(sys.executable); print(sys.version_info[:2]); sys.exit(int(sys.version_info < (3, 9)))'` 验活 Python 3.9+。仅当退出 0 且版本达标，返回路径经过相同过滤并重验稳定后，绑定该绝对路径为 `<python-exe>`。
 - macOS 先查 `xcode-select -p`，无 CLT 跳过 `/usr/bin/python3` 及同一文件的别名。
-- Windows 排除 `*\WindowsApps\*`，启动器只用 `-0p` 查已装路径，禁盲跑 `py -3`。Linux 核实实际解释器版本。
-- 缺失、假桩或无法确认时转①。严禁未批安装或跳过 `validate_skill_repo.py` 由模型肉眼代检。
+- Windows 排除 `*\WindowsApps\*` 与 PyManager 同名代理。可信 `py.exe` 只用 `-0p` 查已装路径，禁盲跑 `py -3`。Linux 核实实际解释器版本。
+- 缺失、假桩或无法确认时转①，来源不明的转发器或管理器入口不试跑。严禁未批安装或跳过 `validate_skill_repo.py` 由模型肉眼代检。
 
 从安装目录定位[校验脚本](scripts/validate_skill_repo.py)，将 `<repo>` 换成待检仓根。下列两组分别用于 macOS / Linux 和 Windows PowerShell，每组首行为预检，次行为严检。
 

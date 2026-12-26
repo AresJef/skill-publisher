@@ -42,11 +42,19 @@ cand="$("$brew" --prefix)/bin/python3"
 ### Windows PowerShell
 
 ```powershell
-Get-Command py.exe,python3.exe,python.exe -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike '*\WindowsApps\*' }
+Get-Command py.exe,python3.exe,python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+  Where-Object {
+    $_.Path -notlike '*\WindowsApps\*' -and
+    ($_.Name -ieq 'py.exe' -or (
+      $_.Path -notlike '*\PyManager\*' -and
+      -not (Test-Path -LiteralPath (Join-Path (Split-Path -LiteralPath $_.Path) 'pymanager.exe') -PathType Leaf -ErrorAction Stop)
+    ))
+  }
 ```
 
-将每个 `py.exe` 的路径赋给 `$launcher`，只用 `& $launcher -0p` 读取已安装解释器路径。禁止盲跑 `py -3`，以免启动器自动安装。
-合并列表与直接找到的解释器，逐个按绝对路径排除 `*\WindowsApps\*` 后验活。无命中时也检查下述本地安装目录。
+仅将可信的 `py.exe` 绝对路径赋给 `$launcher`，只用 `& $launcher -0p` 列出已装解释器，禁止盲跑 `py -3`。PyManager 的 `python.exe` / `python3.exe` 代理即使只跑探针也可能自动安装运行时。
+
+直接枚举、`-0p` 返回、用户指定、本地目录兜底及 `sys.executable` 返回的解释器绝对路径均先排除 `*\WindowsApps\*`、`*\PyManager\*` 和同目录有 `pymanager.exe` 的入口。仅对已辨明的独立运行时执行探针。过滤出错或转发器、管理器入口来源不明时，执行前即列为待核，不靠环境变量禁用自动安装后试跑。无命中时也检查下述本地安装目录。
 
 确证缺失后用 `winget show -e --id Python.Python.3.12 --source winget --disable-interactivity` 只读核实渠道，须成功找到目标包才提供 A。
 
@@ -58,7 +66,7 @@ A 仅提案 `winget install -e --id Python.Python.3.12 --source winget --scope u
 $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
 ```
 
-重新枚举并过滤。仍未命中则用 `Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python*\python.exe" -File` 查找，再排除 `*\WindowsApps\*`，用 `FullName` 重跑探针。
+重跑上述枚举、过滤和验活。首次或装后仍未命中时，用 `Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python*\python.exe" -File -ErrorAction SilentlyContinue` 查找，对每个 `FullName` 按上述同一规则过滤后再验活。
 
 ### Linux
 
@@ -95,6 +103,8 @@ A 只展示一条已填实的锁版本命令，保留原始 epoch、发行修订
 
 只处理命中的信号。推荐项不代表授权。修改源文、改名、删除、暂存和提交等动作须分别明确范围并获批，配置写入按文末确认门执行。
 
+**敏感命中优先。** 仓内 `.skill-publisher.json` 自身或待合并原字段命中敏感或私词规则时，即使同时报 `NAME_MISMATCH`、`COMMIT_TREE_MISMATCH` 等，也暂停生成完整合并预览。禁止在聊天中回显原词或用局部脱敏稿代替最终写入预览。请用户先在本地移除或替换敏感内容，重检确认命中消除后，再为其他配置变更生成完整合并 JSON 并按文末确认门申请批准。
+
 ### 屏蔽私词
 
 **A．推荐本地自填。** 不索取私词。按 `--private-terms PATH`、`SKILL_PUBLISHER_PRIVATE_TERMS`、平台默认文件的优先级，展开并展示精确本机绝对路径和脱敏模板。
@@ -120,7 +130,7 @@ A 只展示一条已填实的锁版本命令，保留原始 epoch、发行修订
 
 - 凭证规则或 `line=null` 的文件名命中只给 A，禁止提供 B。
 - 仓内 `.skill-publisher.json` 无法豁免凭证和私词。`PRIVATE_*` 只推荐改源文，不主动给绕过选项。仅用户主动指出是公开示例误撞私词时，才指向 [README 的仓外例外说明](../README.md)。
-- **B．仅路径或个人信息类的必要公开非凭证示例**，确认可公开才可预览仓根 `.skill-publisher.json` 的 `allowedMatches`。逐项给精确相对路径 `file`、非空字面量 `match` 和理由 `reason`，不得指向配置自身。
+- **B．仅用户目录路径类的必要公开非凭证示例**，确认可公开才可预览仓根 `.skill-publisher.json` 的 `allowedMatches`。逐项给精确相对路径 `file`、非空字面量 `match` 和理由 `reason`，不得指向配置自身。
 
 ### `NAME_MISMATCH`
 
