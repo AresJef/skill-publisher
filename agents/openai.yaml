@@ -1,0 +1,6 @@
+interface:
+  display_name: "skill-publisher"
+  short_description: "公开 Skill 仓发布前确定性校验，经人工确认后透明发版并读回核验"
+  default_prompt: "使用 $skill-publisher 默认只读校验指定 Skill 仓，分列脚本结果和人工走读。发布前展示完整计划，所有写操作须先获明确人工确认。"
+policy:
+  allow_implicit_invocation: false
