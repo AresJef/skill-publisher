@@ -10,11 +10,12 @@ git remote get-url --push --all origin
 git ls-remote --symref origin HEAD
 git ls-remote origin refs/heads/main refs/tags/vX.Y.Z 'refs/tags/vX.Y.Z^{}'
 git status --short
+git symbolic-ref HEAD
 git rev-parse HEAD refs/heads/main
 git tag --list vX.Y.Z
 ```
 
-- 确认读写地址唯一且指向同一仓，展示时隐去凭证。核对远端 HEAD 指向默认分支、本地当前分支为该分支、状态为空、两个本地提交号均为获批的完整 `R`。比较严检报告与审批指纹。
+- 确认读写地址唯一且指向同一仓，展示时隐去凭证。核对远端 HEAD 指向默认分支、本地 `git symbolic-ref HEAD` 输出该分支全称（如 `refs/heads/main`）、状态为空、两个本地提交号均为获批的完整 `R`。比较严检报告与审批指纹。
 - 已有远端分支时，用 `git merge-base --is-ancestor <远端分支提交> <R>` 确认可快进或已等于 `R`。本地缺对象、同名标签已存在、远端信息不全或任何意外变化均停步查明。续发见恢复表。
 - GitHub 写前用 `gh repo view github.com/OWNER/REPO --json url,nameWithOwner,description,repositoryTopics` 获取门面前值。逐项核实返回的主机、所有者与仓名均与 Git 读写远端及获批目标一致，无法确认即停写。若获批的是其他 GitHub 主机，所有 `gh` 命令统一替换为该主机，严检用 `--skip-github` 跳过固定指向 github.com 的探测。
 - **空远端首次建主干单独获批**。用 `git ls-remote origin` 确认成功且无引用，核实托管方预定默认分支。获批后执行 `git push --no-follow-tags origin refs/heads/main:refs/heads/main`，重读 HEAD 和分支，确认默认分支为 `main` 且指向 `R` 后才继续。无输出的网络故障不能当空仓。

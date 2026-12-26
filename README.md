@@ -4,7 +4,7 @@
 
 ## 快速上手
 
-macOS、Linux、Windows 需要 Python 3.9+ 和 Git 2.11+。脚本只用 Python 标准库，无需安装第三方包或 Ruby。把完整目录以 `skill-publisher` 放到宿主的 Skill 目录即可使用 [Skill 入口](SKILL.md)，也可以直接运行[脚本](scripts/validate_skill_repo.py)。
+macOS、Linux、Windows 需要 Python 3.9+ 和 Git 2.18+。脚本只用 Python 标准库，无需安装第三方包或 Ruby。把完整目录以 `skill-publisher` 放到宿主的 Skill 目录即可使用 [Skill 入口](SKILL.md)，也可以直接运行[脚本](scripts/validate_skill_repo.py)。
 
 在本工具根目录执行，示例目标为相邻仓库 `demo-skill`。第一行随时可跑，第二行在合入目标分支并提交后运行。无需初始化配置。
 
@@ -37,7 +37,7 @@ py -3 -I -B scripts/validate_skill_repo.py ../demo-skill --release --json
 | `repo_dir` | 可选位置参数，默认 `.`，传待检仓根 |
 | `--release` | 严检当前提交，阻断脏树、无提交和提交树偏差 |
 | `--json` | 向标准输出写单个 UTF-8 JSON 对象，默认输出人读摘要 |
-| `--skip-github` | 跳过 GitHub 门面探测，适合离线运行 |
+| `--skip-github` | 仅跳过外部 `gh` 门面探测和 `github` 报告字段推导，离线匹配仓外白名单 `allowedMatches.repo` 时仍会只读查询本地 `origin`，不发起网络请求 |
 | `--github-repo OWNER/REPO` | 显式指定 GitHub 仓名，默认从唯一可识别的 `origin` 推导 |
 | `--private-terms PATH` | 显式加载仓外私词表 |
 | `--no-private-terms` | 关闭仓外加载，与上一项互斥，保留仓内防倒灌检查 |
@@ -133,7 +133,8 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 
 | 诊断码 | 处理 |
 | --- | --- |
-| `NOT_REPO_ROOT` / `GIT_UNAVAILABLE` | 传入仓根，确认仓外 PATH 可找到 Git |
+| `NOT_REPO_ROOT` | 传入仓根 |
+| `GIT_UNAVAILABLE` | 确认仓外 PATH 可找到 Git 2.18+（`Requires Git 2.18+.`） |
 | `EXTERNAL_DRIVER` | 检查 Git 属性引用的外部驱动，改用能隔离验证的环境 |
 | `INVALID_PRIVATE_TERMS` / `INVALID_REPO_CONFIG` | 分别检查仓外词表和仓内配置的键、类型与格式 |
 | `PRIVATE_TERMS_IN_REPO` / `PRIVATE_FILE` | 将私词表及其链接移出仓库和关联工作树 |
