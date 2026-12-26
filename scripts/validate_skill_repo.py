@@ -36,9 +36,9 @@ RULES = {
     "LINUX_HOME": r"/home" r"/[^/<>\s\\]+/",
     "WINDOWS_HOME": r"(?i)[a-z]:[\\/]{1,2}Users[\\/]{1,2}[^<>\\/\r\n]+[\\/]{1,2}",
     "PRIVATE_KEY_HEADER": r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----",
-    "TOKEN_GITHUB": r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
-    "TOKEN_SK": r"sk-[A-Za-z0-9_-]{20,}",
-    "TOKEN_AWS": r"(?:AKIA|ASIA)[A-Z0-9]{16}",
+    "TOKEN_GITHUB": r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+    "TOKEN_SK": r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}",
+    "TOKEN_AWS": r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}",
 }
 DEFAULTS = [(name, re.compile(pattern)) for name, pattern in RULES.items()]
 CREDENTIALS = set(RULES) - {"MACOS_HOME", "LINUX_HOME", "WINDOWS_HOME"}
@@ -101,16 +101,32 @@ def identity(info):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
 
 
-def starts_json_object(stream):
-    decoder = None
-    while chunk := stream.read(CHUNK):
-        if decoder is None:
+class JsonPrefix:
+    """Recognize a leading object without retaining whitespace-only chunks."""
+
+    def __init__(self):
+        self.decoder = None
+        self.bom = b""
+
+    def feed(self, chunk):
+        if self.decoder is None:
             utf16 = chunk.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
             encoding = "utf-16" if utf16 else "utf-8-sig"
-            decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
-        prefix = decoder.decode(chunk).lstrip(" \t\r\n")
+            self.decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        prefix = self.decoder.decode(chunk).lstrip(" \t\r\n")
         if prefix:
             return prefix.startswith("{")
+        if chunk.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            self.bom = chunk[:2]
+        return None
+
+
+def starts_json_object(stream):
+    probe = JsonPrefix()
+    while chunk := stream.read(CHUNK):
+        decision = probe.feed(chunk)
+        if decision is not None:
+            return decision
     return False
 
 
@@ -252,6 +268,7 @@ class Audit:
         self.physical = {}
         self.file_ids = set()
         self.protected_paths = set()
+        self.inventory_errors = []
         self.directories = {"."}
         self.index = {}
         self.tree = {}
@@ -284,7 +301,7 @@ class Audit:
         result = subprocess.run(self.git_cmd + list(args), cwd=self.root, env=self.env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, shell=False, timeout=90)
-        if result.returncode not in accept:
+        if accept is not None and result.returncode not in accept:
             self.stop("GIT_FAILED", "Unable to verify Git state.")
         return result
 
@@ -298,8 +315,12 @@ class Audit:
             self.stop("GIT_UNAVAILABLE", "Git is required for validation.")
         self.git_cmd = [executable] + GIT_FLAGS
         result = self.command("rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir",
-                              accept=(0, 128))
+                              accept=None)
         if result.returncode:
+            if b"unknown option" in result.stderr.lower():
+                self.stop("GIT_UNAVAILABLE", "Requires Git 2.18+.")
+            if result.returncode != 128:
+                self.stop("GIT_FAILED", "Cannot establish the Git working tree.")
             if b"not a git repository" not in result.stderr.lower() or os.path.lexists(self.root / ".git"):
                 self.stop("GIT_FAILED", "Cannot establish the Git working tree.")
             self.issue("NOT_GIT_REPO", "No Git working tree found.", level=2 if self.release else 0)
@@ -330,8 +351,12 @@ class Audit:
                 # Disable conversions even when attributes are only present in the index.
                 if driver == "filter":
                     self.git_cmd.extend(["-c", key + "=", "-c", "filter." + name + ".required=false"])
-        if attributes_file and self.drivers:
-            attrs = self.root / Path(attributes_file).expanduser()
+        if self.drivers:
+            if attributes_file:
+                attrs = self.root / Path(attributes_file).expanduser()
+            else:
+                config_home = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+                attrs = Path(config_home) / "git" / "attributes"
             if attrs.is_file():
                 self.check_attributes(attrs.read_bytes())
         if not args.skip_github:
@@ -369,12 +394,14 @@ class Audit:
                     self.file_ids.add((info.st_dev, info.st_ino))
                 key = nfc(path).casefold()
                 if key in seen:
-                    self.issue("PATH_COLLISION", "Case or normalization collision.", path)
-                seen[key] = path
+                    self.inventory_errors.append(("PATH_COLLISION", "Case or normalization collision.",
+                                                  path, seen[key]))
+                else:
+                    seen[key] = path
                 if not valid_path(path):
-                    self.issue("ILLEGAL_PATH", "Path is not portable.", path)
-                elif linked(info):
-                    self.issue("SYMLINK", "Links and junctions are unsupported.", path)
+                    self.inventory_errors.append(("ILLEGAL_PATH", "Path is not portable.", path, None))
+                if linked(info):
+                    self.inventory_errors.append(("SYMLINK", "Links and junctions are unsupported.", path, None))
                 elif stat.S_ISDIR(info.st_mode):
                     self.directories.add(path)
                     continue
@@ -386,7 +413,7 @@ class Audit:
                     if name.casefold() in {"private-terms.json", ".skill-publisher-private.json"}:
                         self.issue("PRIVATE_FILE", "Private configuration must remain outside the repository.", path)
                 else:
-                    self.issue("SPECIAL_FILE", "Only regular files are supported.", path)
+                    self.inventory_errors.append(("SPECIAL_FILE", "Only regular files are supported.", path, None))
                 if name in dirs:
                     dirs.remove(name)
         if self.common and self.drivers:
@@ -438,12 +465,27 @@ class Audit:
                 roots.add(self.common.parent)
             for record in (self.common / "worktrees").glob("*/gitdir"):
                 roots.add(Path(record.read_text(encoding="utf-8").rstrip("\n")).resolve().parent)
-        absolute = path.expanduser().absolute()
+        expanded = path.expanduser()
+        if expanded.is_absolute():
+            absolute = Path(expanded.anchor)
+            parts = expanded.parts[1:]
+        else:
+            absolute = Path.cwd().resolve()
+            parts = expanded.parts
+            while parts and parts[0] in {".", ".."}:
+                if parts[0] == "..":
+                    absolute = absolute.parent
+                parts = parts[1:]
+        candidates = []
+        for part in parts:
+            absolute /= part
+            candidates.append(absolute)
         for candidate in (absolute, absolute.resolve()):
             if inside(candidate, self.root):
                 self.protected_paths.add(candidate.relative_to(self.root).as_posix())
-        for part in [*reversed(absolute.parents), absolute]:
-            if any(inside(part, root) or inside(part.resolve(), root) for root in roots):
+        for part in candidates or [absolute]:
+            resolved = part.resolve()
+            if any(inside(part, root) or inside(resolved, root) for root in roots):
                 self.stop("PRIVATE_TERMS_IN_REPO", "Private configuration is not isolated.", 2)
         path = absolute.resolve(strict=True)
         info = path.stat()
@@ -528,6 +570,11 @@ class Audit:
                 header, eol, path = raw.decode(errors="surrogateescape").split("\t", 2)
                 mode, oid, stage = header.split()
                 self.index[path] = (mode, oid, stage, eol.split())
+        if self.drivers:
+            for path, (mode, oid, stage, _) in self.index.items():
+                if (path not in self.files and posixpath.basename(path) == ".gitattributes"
+                        and mode in MODES):
+                    self.check_attributes(self.command("cat-file", "blob", oid).stdout)
         if self.release:
             head = self.git["head_sha"]
             if not head:
@@ -539,23 +586,31 @@ class Audit:
                         header, path = raw.decode(errors="surrogateescape").split("\t", 1)
                         mode, kind, oid = header.split()
                         self.tree[path] = (mode, oid)
+        reported = set()
+
+        def violation(code, message, path):
+            if (code, path) not in reported:
+                reported.add((code, path))
+                self.issue(code, message, path)
+
         for table in (self.index, self.tree):
             seen = set()
             for path, entry in table.items():
                 if not valid_path(path):
-                    self.issue("ILLEGAL_PATH", "Git path is not portable.", path)
+                    violation("ILLEGAL_PATH", "Git path is not portable.", path)
                 if ignored(path):
-                    self.issue("IGNORED_FILE_TRACKED_IN_GIT", "Remove tracked cache files.", path)
+                    violation("IGNORED_FILE_TRACKED_IN_GIT", "Remove tracked cache files.", path)
                 if entry[0] not in MODES:
-                    self.issue("UNSUPPORTED_MODE", "Only regular Git blobs are supported.", path)
+                    violation("UNSUPPORTED_MODE", "Only regular Git blobs are supported.", path)
                 key = nfc(path).casefold()
                 if key in seen:
-                    self.issue("PATH_COLLISION", "Git path collision.", path)
+                    violation("PATH_COLLISION", "Git path collision.", path)
                 seen.add(key)
 
-    def matches(self, text):
+    def matches(self, text, token_start=0):
         for name, regex in self.rules:
-            for match in regex.finditer(text):
+            start = token_start if name.startswith("TOKEN_") else 0
+            for match in regex.finditer(text, start):
                 yield name, match.start(), match.group()
         if self.literals:
             folded = text.casefold()
@@ -570,7 +625,9 @@ class Audit:
                     pos = folded.find(term, pos + 1)
 
     def scan(self, path, text, line=1, overlap=0, filename=False):
-        for rule, start, value in self.matches(text):
+        # The extra character is lookbehind context, never a token start.
+        token_start = 1 if overlap > 4096 else 0
+        for rule, start, value in self.matches(text, token_start):
             if start + len(value) <= overlap:
                 continue
             def covers(pair):
@@ -660,6 +717,8 @@ class Audit:
         large = size > LIMIT
         attributes = tree and self.drivers and posixpath.basename(path) == ".gitattributes"
         inspect_json = inspect_json or path.lower().endswith(".json")
+        retain = not large or attributes or (publish and path.lower().endswith((".md", "/openai.yaml")))
+        probe = JsonPrefix() if not retain and not inspect_json else None
         for chunk in chunks:
             digest.update(chunk)
             if can_convert:
@@ -673,9 +732,15 @@ class Audit:
                 remaining = remaining[len(expected):]
             # Structured parsers need their input after scanning. Other large files
             # retain only the rolling window, including potential extensionless JSON.
-            if not buffered and not inspect_json and chunk.lstrip().startswith(b"{"):
-                inspect_json = True
-            if not large or attributes or inspect_json or (publish and path.lower().endswith((".md", "/openai.yaml"))):
+            if probe is not None:
+                decision = probe.feed(chunk)
+                if decision is not None:
+                    inspect_json = decision
+                    # CHUNK is even, so skipped UTF-16 whitespace ends on a code unit.
+                    if inspect_json:
+                        buffered.extend(probe.bom)
+                    probe = None
+            if retain or inspect_json:
                 buffered.extend(chunk)
             if not publish or not large:
                 continue
@@ -696,7 +761,7 @@ class Audit:
                 invalid |= bool(re.search(r"[\udc80-\udcff]", text))
                 window = tail + text
                 self.scan(path, window, line, len(tail))
-                tail = window[-4096:]
+                tail = window[-4097:]
                 line += window[:len(window) - len(tail)].count("\n")
         if large and publish and not binary:
             try:
@@ -889,7 +954,7 @@ class Audit:
                 if values.get("name") != name:
                     self.issue("NAME_MISMATCH", "Expected " + name + ", got " + values.get("name", "(missing)"), entry)
                 version = values.get("metadata.version") or values.get("version")
-                if len(roots) > 1 and not version:
+                if len(roots) > 1 and not (version or "").strip():
                     self.issue("MISSING_VERSION", "Multi-package skills require a version.", entry)
                 versions.add(version)
                 interface = prefix + "agents/openai.yaml"
@@ -904,7 +969,10 @@ class Audit:
                 file_hashes=files, commit_tree=dict(status=status, counts=counts, **diff))
         if len(versions) > 1:
             self.issue("VERSION_MISMATCH", "Package versions must agree.")
-        targets = paths_with_parents(published) if self.release else self.directories | disk.keys()
+        if self.release:
+            targets = paths_with_parents(published)
+        else:
+            targets = {d for d in self.directories if not self.skip(d)} | disk.keys()
         targets = {nfc(p) for p in targets}
         for path in sorted(markdown):
             self.markdown(path, targets)
@@ -939,13 +1007,13 @@ class Audit:
         for number, raw in markdown_links(data.decode(encoding, errors="replace")):
             raw = re.sub(r"\\([() ])", r"\1", raw)
             try:
-                require(not re.search(r"%(?![0-9a-fA-F]{2})", raw))
                 # Only literal delimiters have URL syntax. Decode the path once.
                 local = re.split(r"[?#]", raw, maxsplit=1)[0]
                 require(not re.match(r"^[a-zA-Z]:|^[\\/]{2}", local))
                 require("\0" not in local and "\\" not in local)
                 if raw.startswith("#") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw):
                     continue
+                require(not re.search(r"%(?![0-9a-fA-F]{2})", local))
                 target = unquote(local, errors="strict")
                 require(not re.match(r"^[a-zA-Z]:|^[\\/]{2}", target))
                 require("\0" not in target and "\\" not in target)
@@ -997,6 +1065,11 @@ class Audit:
         if self.git["is_git_repo"]:
             self.git_state()
         self.inspect_files()
+        for code, message, path, other in self.inventory_errors:
+            if not self.skip(path):
+                self.issue(code, message, path)
+            elif other is not None and not self.skip(other):
+                self.issue(code, message, other)
         self.packages()
         self.probe(args)
         for path, meta in self.files.items():
@@ -1013,7 +1086,7 @@ class Audit:
                 return value
             if (value in self.protected_paths or next(self.matches(value), None) or re.search(r"://[^/\s]*@|[\ud800-\udfff]", value)
                     or (hasattr(self, "root") and str(self.root) in value)
-                    or re.search(r"(?:^|\s)(?:/(?:tmp|private|var|opt|etc)/|[A-Za-z]:[\\/])", value)):
+                    or re.search(r"(?:^|[\s'\"(:])/(?:tmp|private|var|opt|etc|Volumes|mnt|srv|media|root)/|(?:^|\s)[A-Za-z]:[\\/]", value)):
                 if value not in aliases:
                     label = "redacted-path" if path else "redacted"
                     aliases[value] = "<" + label + "#" + str(len(aliases) + 1) + ">"
@@ -1147,27 +1220,48 @@ def markdown_links(text):
     fence = None
     masked = []
     containers = []
+    indents = [0]
+    paragraph = False
     for line in text.splitlines():
         prefix = re.match(r"(?: {0,3}>[ \t]?)*", line)[0]
         level = prefix.count(">")
+        if containers and level != containers[-1]:
+            indents = [0]
+            paragraph = False
         containers.append(level)
-        line = line[len(prefix):]
-        if fence and level < fence_level:
+        line = line[len(prefix):].expandtabs(4)
+        if fence and (level < fence_level or (line.strip() and not line.startswith(" " * fence_indent))):
             fence = None
         if fence:
-            if level == fence_level and fence.fullmatch(line):
+            if level == fence_level and fence.fullmatch(line[fence_indent:]):
                 fence = None
             masked.append("")
             continue
+        if not line.strip():
+            paragraph = False
+            masked.append("")
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        while indent < indents[-1]:
+            indents.pop()
+        line = line[indents[-1]:]
+        # Each marker establishes the content column for its continuation lines.
+        while marker := re.match(r" {0,3}(?:[-+*]|\d{1,9}[.)])(?: {1,4}(?! )| |$)", line):
+            indents.append(indents[-1] + marker.end())
+            line = line[marker.end():]
+            paragraph = False
         opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
-        if opening:
+        if opening and (opening[1][0] != "\x60" or "\x60" not in line[opening.end():]):
+            paragraph = False
+            fence_indent = indents[-1]
             fence_level = level
             marker = opening[1]
             fence = re.compile(r" {0,3}" + marker[0] + "{" + str(len(marker)) + r",}\s*")
             masked.append("")
-        elif line.startswith(("    ", "\t")):
+        elif not paragraph and line.startswith("    "):
             masked.append("")
         else:
+            paragraph = bool(line.strip()) and not re.match(r" {0,3}(?:#{1,6}(?: |$)|(?:=+|-+)\s*$)", line)
             masked.append(line)
     text = "\n".join(masked)
     text = re.sub(r"<!--.*?(?:-->|\Z)|(?<!\x60)(\x60+)(?!\x60).*?(?<!\x60)\1(?!\x60)",
