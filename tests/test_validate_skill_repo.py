@@ -501,8 +501,10 @@ class Isolation(Sandbox):
     def test_attributes_missing_on_disk_still_in_index(self):
         self.put("sub/guide.md", "guide")
         for name in (".gitattributes", "sub/.gitattributes"):
-            path = self.put(name, "*.md filter=demo\n")
+            path = self.put(name, "# No driver in the committed tree\n")
             self.commit()
+            write(path, "*.md filter=demo\n")
+            self.git("add", name)
             path.unlink()
             self.git("config", "filter.demo.clean", "unavailable-command")
             for flags in ([], ["--release"]):
