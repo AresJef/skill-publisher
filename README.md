@@ -6,11 +6,11 @@
 
 macOS、Linux、Windows 需要 Python 3.9+ 和 Git 2.18+。脚本只用 Python 标准库，无需安装第三方包或 Ruby。把完整目录以 `skill-publisher` 放到宿主的 Skill 目录即可使用 [Skill 入口](SKILL.md)，也可以直接运行[脚本](scripts/validate_skill_repo.py)。
 
-先按[环境验活与按需配置](references/env-and-config.md)核实 Python 3.9+ 的绝对路径，避免误用系统假桩。
+先核实已安装的 Python 3.9+ 绝对路径，避免误用系统假桩（完整验活与排错规则见[环境验活与按需配置](references/env-and-config.md)及文末排错速查）：
 
-- macOS 未安装命令行工具（CLT）时，跳过 `/usr/bin/python3` 及其别名，避免弹出安装框。
-- Windows 首次检查和安装后复验时，所有解释器路径都要排除 `*\WindowsApps\*`、`*\PyManager\*` 和同目录有 `pymanager.exe` 的 `python.exe` / `python3.exe`。可信的 `py.exe` 只用 `-0p` 查已装路径。不要盲跑 `py -3` 或直接运行 PyManager 同名代理，未安装 Python 时可能未经批准就触发自动安装。来源不明的转发器或管理器入口不试跑。
-- Linux 多版本并存时，若 `python3` 版本过低，继续检查 `python3.12` 等版本化命令。
+- **macOS**：未装命令行工具（CLT）时跳过 `/usr/bin/python3`。
+- **Windows**：跳过 `WindowsApps` 与 `PyManager` 代理，用可信 `py.exe -0p` 查已装路径，勿盲跑 `py -3`。
+- **Linux**：默认 `python3` 低于 3.9 时，继续检查 `python3.12` 等版本化命令。
 
 把下方 `<python-exe>` 换成已核实的绝对路径，在本工具根目录检查相邻仓库 `demo-skill`。第一行随时可预检，第二行在合入目标分支并提交后运行。无需初始化配置。
 
@@ -26,6 +26,19 @@ macOS、Linux、Windows 需要 Python 3.9+ 和 Git 2.18+。脚本只用 Python �
 ```powershell
 & "<python-exe>" -I -B scripts/validate_skill_repo.py ../demo-skill
 & "<python-exe>" -I -B scripts/validate_skill_repo.py ../demo-skill --release --json
+```
+
+通过时的默认摘要输出示例（依次为模式与结果、提交号；次行为包名、版本、64 位 SHA-256 指纹与提交树对账状态）：
+
+```text
+release PASS a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2
+demo-skill 1.0.0 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 match
+```
+
+存在缺陷时会逐行列出位置、规则与原因，例如：
+
+```text
+ERROR SENSITIVE_MATCH README.md 12 MACOS_HOME Sensitive material detected.
 ```
 
 日常预检列出未提交文件并继续检查，按需运行 `git diff --check` 及其暂存区版本。正式严检固定洁净 `HEAD` 为发行提交 `R`，逐项核对磁盘、索引和提交树，从 `R` 读取仓内配置、检查发布文本和链接。脚本不写仓、不打标、不推送。Git 子进程数量为 `O(1)`，文件增多时仍批量读取 Git 对象。
