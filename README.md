@@ -6,20 +6,26 @@
 
 macOS、Linux、Windows 需要 Python 3.9+ 和 Git 2.18+。脚本只用 Python 标准库，无需安装第三方包或 Ruby。把完整目录以 `skill-publisher` 放到宿主的 Skill 目录即可使用 [Skill 入口](SKILL.md)，也可以直接运行[脚本](scripts/validate_skill_repo.py)。
 
-在本工具根目录执行，示例目标为相邻仓库 `demo-skill`。第一行随时可跑，第二行在合入目标分支并提交后运行。无需初始化配置。
+先按[环境验活与按需配置](references/env-and-config.md)核实 Python 3.9+ 的绝对路径，避免误用系统假桩。
+
+- macOS 未安装命令行工具（CLT）时，跳过 `/usr/bin/python3` 及其别名，避免弹出安装框。
+- Windows 排除 `*\WindowsApps\*` 空壳。若有可信的启动器，先用 `py -0p` 核对已装路径，别直接运行 `py -3`，以免触发自动安装。
+- Linux 多版本并存时，若 `python3` 版本过低，继续检查 `python3.12` 等版本化命令。
+
+把下方 `<python-exe>` 换成已核实的绝对路径，在本工具根目录检查相邻仓库 `demo-skill`。第一行随时可预检，第二行在合入目标分支并提交后运行。无需初始化配置。
 
 **macOS / Linux**
 
 ```sh
-python3 -I -B scripts/validate_skill_repo.py ../demo-skill
-python3 -I -B scripts/validate_skill_repo.py ../demo-skill --release --json
+"<python-exe>" -I -B scripts/validate_skill_repo.py ../demo-skill
+"<python-exe>" -I -B scripts/validate_skill_repo.py ../demo-skill --release --json
 ```
 
 **Windows PowerShell**
 
 ```powershell
-py -3 -I -B scripts/validate_skill_repo.py ../demo-skill
-py -3 -I -B scripts/validate_skill_repo.py ../demo-skill --release --json
+& "<python-exe>" -I -B scripts/validate_skill_repo.py ../demo-skill
+& "<python-exe>" -I -B scripts/validate_skill_repo.py ../demo-skill --release --json
 ```
 
 日常预检列出未提交文件并继续检查，按需运行 `git diff --check` 及其暂存区版本。正式严检固定洁净 `HEAD` 为发行提交 `R`，逐项核对磁盘、索引和提交树，从 `R` 读取仓内配置、检查发布文本和链接。脚本不写仓、不打标、不推送。Git 子进程数量为 `O(1)`，文件增多时仍批量读取 Git 对象。
@@ -65,7 +71,7 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 
 ## 按需配置
 
-两份配置都用 UTF-8 JSON，拒绝重复键和未知键，`schemaVersion` 必须为整数 `1`。
+两份配置都用 UTF-8 JSON，拒绝重复键和未知键，`schemaVersion` 必须为整数 `1`。助手代写 `private-terms.json` 或 `.skill-publisher.json` 前，须展示绝对路径和合并原字段后的完整 JSON，获明确批准后才写。仓内配置须在 `--release` 前提交。
 
 ### 仓内只放公开设置
 
@@ -88,7 +94,9 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 
 ### 私词表只放仓外
 
-要屏蔽个人邮箱或特定词时，在本机仓外创建 `private-terms.json`。依次查找 `--private-terms PATH`、环境变量 `SKILL_PUBLISHER_PRIVATE_TERMS`、平台默认文件。
+要屏蔽个人邮箱或特定词时，助手默认提供仓外路径和脱敏模板，供你在本机自填 `private-terms.json`。只有你主动提供私词并明确要求助手代写，助手才会预览拟写内容。已有未公开词表请在本地自行合并。
+
+依次查找 `--private-terms PATH`、环境变量 `SKILL_PUBLISHER_PRIVATE_TERMS`、平台默认文件。
 
 - macOS / Linux 使用 `$XDG_CONFIG_HOME/skill-publisher/private-terms.json`，未设置时用 `~/.config/skill-publisher/private-terms.json`。
 - Windows 使用 `%APPDATA%\skill-publisher\private-terms.json`，未设置或文件不存在时回退到 `%USERPROFILE%\.config\skill-publisher\private-terms.json`。
@@ -118,7 +126,9 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 
 ## 发布与跨平台设置
 
-明确要求发版后，先通过严检和三项人工走读，再批准具体目标与逐条命令。按[发布与读回规程](references/release-sop.md)核对默认分支与附注标签的最终提交。GitHub 还要经 API 解引用 Release 关联标签，三方均须等于 `R`。可选的 `gh` 门面探测失败不阻断本地校验。
+明确要求发版后，先通过严检和三项人工走读，再核对目标与逐条命令。发版须明确批准。若需降级为两步推送，还须单独批准。纯文本批准须写明当次版本号或唯一提交号前缀及具体动作，卡片须选择当前清单对应的动作。“行”“默认吧”等模糊答复无效。
+
+按[发布与读回规程](references/release-sop.md)核对默认分支与附注标签的最终提交。GitHub 还要经 API 解引用 Release 关联标签，三方均须等于 `R`。可选的 `gh` 门面探测失败不阻断本地校验。
 
 [OpenAI 界面配置](agents/openai.yaml)关闭隐式调用。使用 Claude Code 时，可在个人安装副本的 `SKILL.md` frontmatter 加入 `disable-model-invocation: true`，仅手动触发。任何宿主都须在写前取得人工批准。
 
@@ -131,14 +141,15 @@ JSON 的 `schema_version` 为 `1`。先看 `mode`（`precheck` 或 `release`）�
 
 ## 排错速查
 
-| 诊断码 | 处理 |
+| 现象或诊断码 | 处理 |
 | --- | --- |
+| Python 3.9+ 缺失 / 三平台系统假桩 | macOS 无 CLT 时跳过 `/usr/bin/python3`。Windows 排除 `*\WindowsApps\*`，用可信启动器执行 `py -0p`。Linux 检查各个 `python3.X`。见[环境验活与按需配置](references/env-and-config.md)或[官网手动安装](https://www.python.org/downloads/)。助手不得未经批准安装，也不得跳过脚本用肉眼代检 |
 | `NOT_REPO_ROOT` | 传入仓根 |
-| `GIT_UNAVAILABLE` | 确认仓外 PATH 可找到 Git 2.18+（`Requires Git 2.18+.`） |
+| `GIT_UNAVAILABLE` | 确认仓外 PATH 可找到 Git 2.18+（`Requires Git 2.18+.`）。可从 [Git 官网](https://git-scm.com/downloads) 或用 Homebrew、winget、apt、dnf 手动安装。助手仅报错、给出指引后暂停，不提供一键补装 |
 | `EXTERNAL_DRIVER` | 检查 Git 属性引用的外部驱动，改用能隔离验证的环境 |
 | `INVALID_PRIVATE_TERMS` / `INVALID_REPO_CONFIG` | 分别检查仓外词表和仓内配置的键、类型与格式 |
 | `PRIVATE_TERMS_IN_REPO` / `PRIVATE_FILE` | 将私词表及其链接移出仓库和关联工作树 |
-| `SENSITIVE_MATCH` | 按文件、行号和规则移除泄露内容，避免在报告中复述原文 |
+| `SENSITIVE_MATCH` | 只报脱敏位置、行号和规则，不复述原文。优先移除泄露内容或改用安全占位符，文件名命中则改名。仓内 `.skill-publisher.json` 无法豁免凭证和私词。仅公开的非凭证路径或个人信息示例可考虑仓内 `allowedMatches`。公开示例误撞私词见上文仓外例外说明 |
 | `STALE_ALLOWED_MATCH` | 删除不再命中的仓内例外 |
 | `NAME_MISMATCH` / `VERSION_MISMATCH` | 核对安装名和多包版本 |
 | `BROKEN_LINK` | 核对路径大小写，严检时确认目标已提交 |
